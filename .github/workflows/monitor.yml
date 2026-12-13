@@ -1,0 +1,74 @@
+# Монитор живёт ~14 минут, GitHub запускает его каждые 15 минут.
+# Состояние (поиски, история, скрытые продавцы) хранится зашифрованным в ветке `data`.
+# Работает, только если в Settings → Secrets and variables → Actions → Variables есть LOTMON = on.
+# Так расписание не тратит минуты, пока всё не настроено, и это же выключатель.
+name: monitor
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: monitor
+  cancel-in-progress: false
+
+jobs:
+  run:
+    if: vars.LOTMON == 'on'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Load state
+        env:
+          DB_KEY: ${{ secrets.DB_KEY }}
+        run: |
+          mkdir -p data
+          if git fetch --depth=1 origin data 2>/dev/null; then
+            git show FETCH_HEAD:lotmon.enc > data/lotmon.enc
+            python -m lotmon decrypt data/lotmon.enc data/lotmon.sqlite
+            echo "state loaded"
+          else
+            echo "no saved state yet"
+          fi
+
+      - name: Run
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          OWNER_ID: ${{ secrets.OWNER_ID }}
+          DB_PATH: data/lotmon.sqlite
+          RUN_SECONDS: "840"
+          PYTHONUNBUFFERED: "1"
+        run: python -m lotmon run
+
+      - name: Save state
+        if: always()
+        env:
+          DB_KEY: ${{ secrets.DB_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -f data/lotmon.sqlite ] || { echo "nothing to save"; exit 0; }
+          python -m lotmon encrypt data/lotmon.sqlite "$RUNNER_TEMP/lotmon.enc"
+          dir="$(mktemp -d)"
+          cp "$RUNNER_TEMP/lotmon.enc" "$dir/"
+          cd "$dir"
+          git init -q -b data
+          git add lotmon.enc
+          git -c user.name="lotmon" -c user.email="lotmon@users.noreply.github.com" commit -qm "state"
+          git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:data
+          echo "state saved"
