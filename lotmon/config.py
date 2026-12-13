@@ -23,7 +23,6 @@ class Config:
     db_path: str
     run_seconds: int           # 0 = работать бесконечно (сервер)
     max_catchup_hours: float   # насколько назад догонять пропущенное
-    backfill_hours: float      # новый поиск сразу проверяет объявления за это время
     verbose: bool              # печатать тексты в лог (на публичном GitHub — нельзя)
 
     @classmethod
@@ -38,6 +37,5 @@ class Config:
             db_path=os.environ.get("DB_PATH", "data/lotmon.sqlite"),
             run_seconds=int(os.environ.get("RUN_SECONDS", "0")),
             max_catchup_hours=float(os.environ.get("MAX_CATCHUP_HOURS", "6")),
-            backfill_hours=float(os.environ.get("BACKFILL_HOURS", "24")),
             verbose=os.environ.get("VERBOSE", "0") == "1",
         )

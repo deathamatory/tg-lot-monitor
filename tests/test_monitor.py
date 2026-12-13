@@ -113,7 +113,6 @@ class HistoryReader(FakeReader):
 
 def test_backfill_sends_last_day_only_for_new_search(tmp_path):
     mon, vasya = make(tmp_path)
-    mon.cfg.backfill_hours = 24
     now = dt.datetime.now(dt.timezone.utc)
     fresh = message("Продам RTX 3080", mid=1)
     fresh.date = now - dt.timedelta(hours=3)
@@ -154,3 +153,21 @@ def test_sweep_picks_messages_missed_by_live_stream(tmp_path, monkeypatch):
 
     asyncio.run(go())
     assert len(mon.notifier.sent) == 1  # второй проход не прислал повтор
+
+
+def test_backfill_period_is_per_search(tmp_path):
+    mon, vasya = make(tmp_path)
+    now = dt.datetime.now(dt.timezone.utc)
+    old = message("Продам RTX 3090 давно", mid=2)
+    old.date = now - dt.timedelta(hours=30)
+    old._sender, old._sender_id = vasya, 7
+    mon.reader = HistoryReader({7: vasya}, [Dialog(channel(), [old])])
+    rtx_id = mon.store.searches()[0].id
+    mon.store.set_search_setting(rtx_id, "backfill_hours", 72)   # 3 дня: старое попадёт
+    off_id = mon.store.add_search("Без проверки", ["3090"])
+    mon.store.set_search_setting(off_id, "backfill_hours", 0)     # не проверять прошлое
+
+    asyncio.run(mon.backfill())
+    assert [post.text for _, post in mon.notifier.sent] == ["Продам RTX 3090 давно"]
+    assert mon.notifier.sent[0][0].search_names == ["RTX"]
+    assert mon.store.pending_backfill() == []

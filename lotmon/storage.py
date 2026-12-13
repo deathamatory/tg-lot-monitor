@@ -4,57 +4,24 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import sqlite3
 import time
 from dataclasses import dataclass
+from typing import Any
 
+from . import settings as S
 from .dedup import PastFind
 from .matcher import SearchRule
+from .migrations import migrate
 from .price import Price
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS searches (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    created REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS patterns (
-    id INTEGER PRIMARY KEY,
-    search_id INTEGER NOT NULL REFERENCES searches(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK (kind IN ('include', 'exclude')),
-    text TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS hidden_sellers (
-    key TEXT PRIMARY KEY,
-    label TEXT,
-    created REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS finds (
-    id INTEGER PRIMARY KEY,
-    search_id INTEGER,
-    search_name TEXT,
-    chat_id INTEGER NOT NULL,
-    msg_id INTEGER NOT NULL,
-    grouped_id INTEGER,
-    chat_title TEXT,
-    seller_key TEXT,
-    seller_label TEXT,
-    link TEXT,
-    price_amount REAL,
-    price_currency TEXT,
-    tokens TEXT,
-    excerpt TEXT,
-    kind TEXT NOT NULL DEFAULT 'new',
-    status TEXT NOT NULL DEFAULT 'sent',
-    created REAL NOT NULL,
-    UNIQUE (chat_id, msg_id)
-);
-CREATE INDEX IF NOT EXISTS finds_created ON finds(created);
-CREATE INDEX IF NOT EXISTS finds_group ON finds(chat_id, grouped_id);
-CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
-"""
+log = logging.getLogger("lotmon")
 
+FINGERPRINT_MIN_DAYS = 7      # уже виденные сообщения помним минимум неделю (догон, проверка за 3 дня)
+HISTORY_MAX_ROWS = 5000       # страховка от разрастания истории
+VACUUM_EVERY = 86400          # сжимать файл базы не чаще раза в сутки
 
 @dataclass
 class Search:
@@ -87,22 +54,18 @@ class Store:
     def __init__(self, path: str):
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
+        self.path = path
         self.db.execute("PRAGMA foreign_keys = ON")
-        self.db.executescript(SCHEMA)
-        self._migrate()
-        self.db.commit()
-        self.version = 0  # растёт при любом изменении поисков, чтобы сбрасывать кэш правил
-
-    def _migrate(self) -> None:
-        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(searches)")}
-        if "backfilled" not in cols:  # 0 = ещё не проверяли объявления за прошлые сутки
-            self.db.execute("ALTER TABLE searches ADD COLUMN backfilled INTEGER NOT NULL DEFAULT 0")
+        applied = migrate(self.db)
+        if applied:
+            log.info("database migrated to version %d", applied[-1])
+        self.rules_version = 0  # растёт при любом изменении поисков, чтобы сбрасывать кэш правил
 
     def close(self) -> None:
         self.db.commit()
         self.db.close()
 
-    # --- настройки -------------------------------------------------------
+    # --- служебное состояние (не настройки) --------------------------------
     def get(self, key: str, default=None):
         row = self.db.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
         return json.loads(row["value"]) if row else default
@@ -113,9 +76,48 @@ class Store:
                         (key, json.dumps(value, ensure_ascii=False)))
         self.db.commit()
 
+    # --- настройки (описаны в settings.py) ----------------------------------
+    def setting(self, key: str) -> Any:
+        spec = S.get(key)
+        assert spec.scope == S.GLOBAL, key
+        row = self.db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return self._valid_or_default(spec, row)
+
+    def set_setting(self, key: str, value: Any) -> None:
+        spec = S.get(key)
+        assert spec.scope == S.GLOBAL, key
+        self.db.execute("INSERT INTO settings(key, value) VALUES(?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (key, json.dumps(spec.validate(value))))
+        self.db.commit()
+
+    def search_setting(self, search_id: int, key: str) -> Any:
+        spec = S.get(key)
+        assert spec.scope == S.SEARCH, key
+        row = self.db.execute("SELECT value FROM search_settings WHERE search_id = ? AND key = ?",
+                              (search_id, key)).fetchone()
+        return self._valid_or_default(spec, row)
+
+    def set_search_setting(self, search_id: int, key: str, value: Any) -> None:
+        spec = S.get(key)
+        assert spec.scope == S.SEARCH, key
+        self.db.execute("INSERT INTO search_settings(search_id, key, value) VALUES(?, ?, ?) "
+                        "ON CONFLICT(search_id, key) DO UPDATE SET value = excluded.value",
+                        (search_id, key, json.dumps(spec.validate(value))))
+        self.db.commit()
+
+    @staticmethod
+    def _valid_or_default(spec: S.Setting, row) -> Any:
+        if not row:
+            return spec.default
+        try:
+            return spec.validate(json.loads(row[0]))
+        except ValueError:
+            return spec.default  # значение из старой версии, которого больше нет в списке
+
     # --- поиски ----------------------------------------------------------
     def add_search(self, name: str, include: list[str], exclude: list[str] | None = None) -> int:
-        self.version += 1
+        self.rules_version += 1
         cur = self.db.execute("INSERT INTO searches(name, enabled, created) VALUES(?, 1, ?)",
                               (name.strip(), time.time()))
         sid = cur.lastrowid
@@ -127,7 +129,7 @@ class Store:
         return sid
 
     def add_pattern(self, search_id: int, kind: str, text: str, commit: bool = True) -> None:
-        self.version += 1
+        self.rules_version += 1
         text = text.strip()
         if text:
             self.db.execute("INSERT INTO patterns(search_id, kind, text) VALUES(?, ?, ?)",
@@ -136,7 +138,7 @@ class Store:
             self.db.commit()
 
     def remove_pattern(self, pattern_id: int) -> None:
-        self.version += 1
+        self.rules_version += 1
         self.db.execute("DELETE FROM patterns WHERE id = ?", (pattern_id,))
         self.db.commit()
 
@@ -161,22 +163,23 @@ class Store:
         rows = self.db.execute("SELECT id FROM searches WHERE enabled = 1 AND backfilled = 0").fetchall()
         return [r["id"] for r in rows]
 
-    def mark_backfilled(self, search_ids: list[int]) -> None:
-        self.db.executemany("UPDATE searches SET backfilled = 1 WHERE id = ?", [(i,) for i in search_ids])
+    def mark_backfilled(self, search_ids: list[int], done: bool = True) -> None:
+        self.db.executemany("UPDATE searches SET backfilled = ? WHERE id = ?",
+                            [(int(done), i) for i in search_ids])
         self.db.commit()
 
     def rename_search(self, search_id: int, name: str) -> None:
-        self.version += 1
+        self.rules_version += 1
         self.db.execute("UPDATE searches SET name = ? WHERE id = ?", (name.strip(), search_id))
         self.db.commit()
 
     def set_enabled(self, search_id: int, enabled: bool) -> None:
-        self.version += 1
+        self.rules_version += 1
         self.db.execute("UPDATE searches SET enabled = ? WHERE id = ?", (int(enabled), search_id))
         self.db.commit()
 
     def delete_search(self, search_id: int) -> None:
-        self.version += 1
+        self.rules_version += 1
         self.db.execute("DELETE FROM searches WHERE id = ?", (search_id,))
         self.db.commit()
 
@@ -204,62 +207,110 @@ class Store:
                                "ORDER BY created DESC").fetchall()
         return [(r["rowid"], r["label"] or r["key"]) for r in rows]
 
-    # --- находки ---------------------------------------------------------
+    # --- отпечатки: уже виденное и поиск повторов ----------------------------
     def already_seen(self, chat_id: int, msg_id: int, grouped_id: int | None) -> bool:
-        if self.db.execute("SELECT 1 FROM finds WHERE chat_id = ? AND msg_id = ?",
+        if self.db.execute("SELECT 1 FROM fingerprints WHERE chat_id = ? AND msg_id = ?",
                            (chat_id, msg_id)).fetchone():
             return True
-        if grouped_id and self.db.execute("SELECT 1 FROM finds WHERE chat_id = ? AND grouped_id = ?",
+        if grouped_id and self.db.execute("SELECT 1 FROM fingerprints WHERE chat_id = ? AND grouped_id = ?",
                                           (chat_id, grouped_id)).fetchone():
             return True
         return False
 
     def past_finds(self, since: float) -> list[PastFind]:
-        rows = self.db.execute("SELECT seller_key, tokens, price_amount, price_currency FROM finds "
+        rows = self.db.execute("SELECT seller_key, tokens, price_amount, price_currency FROM fingerprints "
                                "WHERE created >= ?", (since,)).fetchall()
         out = []
         for r in rows:
             price = Price(r["price_amount"], r["price_currency"]) if r["price_amount"] else None
-            out.append(PastFind(r["seller_key"], frozenset(json.loads(r["tokens"] or "[]")), price))
+            out.append(PastFind(r["seller_key"], frozenset(json.loads(r["tokens"])), price))
         return out
 
-    def add_find(self, *, search_id, search_name, chat_id, msg_id, grouped_id, chat_title,
-                 seller_key, seller_label, link, price: Price | None, tokens, excerpt,
-                 kind: str, status: str = "sent") -> int:
+    def add_fingerprint(self, *, chat_id, msg_id, grouped_id, seller_key, price: Price | None,
+                        tokens, commit: bool = True) -> None:
+        self.db.execute(
+            "INSERT INTO fingerprints(chat_id, msg_id, grouped_id, seller_key, tokens, price_amount, "
+            "price_currency, created) VALUES(?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(chat_id, msg_id) DO UPDATE SET tokens = excluded.tokens, "
+            "price_amount = excluded.price_amount, price_currency = excluded.price_currency, "
+            "created = excluded.created",
+            (chat_id, msg_id, grouped_id, seller_key, json.dumps(sorted(tokens), ensure_ascii=False),
+             price.amount if price else None, price.currency if price else None, time.time()))
+        if commit:
+            self.db.commit()
+
+    # --- история присланного ------------------------------------------------
+    def add_history(self, *, search_id, search_name, chat_id, msg_id, grouped_id, chat_title,
+                    seller_key, seller_label, link, price: Price | None, excerpt,
+                    kind: str, commit: bool = True) -> int:
         cur = self.db.execute(
-            "INSERT INTO finds(search_id, search_name, chat_id, msg_id, grouped_id, "
-            "chat_title, seller_key, seller_label, link, price_amount, price_currency, tokens, "
-            "excerpt, kind, status, created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "INSERT INTO history(search_id, search_name, chat_id, msg_id, grouped_id, "
+            "chat_title, seller_key, seller_label, link, price_amount, price_currency, "
+            "excerpt, kind, status, created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'sent',?) "
             "ON CONFLICT(chat_id, msg_id) DO UPDATE SET price_amount = excluded.price_amount, "
-            "price_currency = excluded.price_currency, tokens = excluded.tokens, "
-            "excerpt = excluded.excerpt, kind = excluded.kind, status = excluded.status, "
-            "created = excluded.created RETURNING id",
+            "price_currency = excluded.price_currency, excerpt = excluded.excerpt, "
+            "kind = excluded.kind, status = 'sent', created = excluded.created RETURNING id",
             (search_id, search_name, chat_id, msg_id, grouped_id, chat_title, seller_key,
              seller_label, link, price.amount if price else None, price.currency if price else None,
-             json.dumps(sorted(tokens), ensure_ascii=False), excerpt, kind, status, time.time()))
+             excerpt, kind, time.time()))
         row = cur.fetchone()
-        self.db.commit()
+        if commit:
+            self.db.commit()
         return row[0]
 
     def set_find_status(self, find_id: int, status: str) -> None:
-        self.db.execute("UPDATE finds SET status = ? WHERE id = ?", (status, find_id))
+        self.db.execute("UPDATE history SET status = ? WHERE id = ?", (status, find_id))
         self.db.commit()
 
     def find(self, find_id: int) -> Find | None:
-        r = self.db.execute("SELECT * FROM finds WHERE id = ?", (find_id,)).fetchone()
+        r = self.db.execute("SELECT * FROM history WHERE id = ?", (find_id,)).fetchone()
         return self._find(r) if r else None
 
     def history(self, limit: int = 15, offset: int = 0) -> list[Find]:
-        rows = self.db.execute("SELECT * FROM finds WHERE status != 'skipped' "
-                               "ORDER BY created DESC LIMIT ? OFFSET ?", (limit, offset)).fetchall()
+        rows = self.db.execute("SELECT * FROM history ORDER BY created DESC LIMIT ? OFFSET ?",
+                               (limit, offset)).fetchall()
         return [self._find(r) for r in rows]
-
-    def prune(self, older_than: float) -> None:
-        self.db.execute("DELETE FROM finds WHERE created < ?", (older_than,))
-        self.db.commit()
 
     @staticmethod
     def _find(r) -> Find:
         price = Price(r["price_amount"], r["price_currency"]) if r["price_amount"] else None
         return Find(r["id"], r["search_name"], r["chat_title"], r["seller_key"], r["seller_label"],
                     r["link"], price, r["excerpt"], r["kind"], r["status"], r["created"])
+
+    # --- обслуживание: чтобы база не разрасталась -----------------------------
+    def cleanup(self, now: float | None = None) -> dict[str, int]:
+        """Удалить устаревшее. Отпечатки живут столько, сколько окно повторов,
+        история — сколько выбрано в настройках (и не больше HISTORY_MAX_ROWS строк)."""
+        now = now or time.time()
+        fp_days = max(self.setting("dedup_days"), FINGERPRINT_MIN_DAYS)
+        removed = {
+            "fingerprints": self.db.execute("DELETE FROM fingerprints WHERE created < ?",
+                                            (now - fp_days * 86400,)).rowcount,
+            "history": self.db.execute("DELETE FROM history WHERE created < ?",
+                                       (now - self.setting("history_days") * 86400,)).rowcount,
+        }
+        removed["history"] += self.db.execute(
+            "DELETE FROM history WHERE id NOT IN "
+            "(SELECT id FROM history ORDER BY created DESC LIMIT ?)", (HISTORY_MAX_ROWS,)).rowcount
+        self.db.commit()
+        return removed
+
+    def vacuum_if_due(self, now: float | None = None) -> bool:
+        """Вернуть освободившееся место файлу (раз в сутки)."""
+        now = now or time.time()
+        if now - (self.get("last_vacuum") or 0) < VACUUM_EVERY:
+            return False
+        self.set("last_vacuum", now)
+        self.db.commit()
+        self.db.execute("VACUUM")
+        return True
+
+    def stats(self) -> dict[str, int]:
+        page = self.db.execute("PRAGMA page_size").fetchone()[0]
+        pages = self.db.execute("PRAGMA page_count").fetchone()[0]
+        out = {"size_kb": page * pages // 1024}
+        if self.path != ":memory:" and os.path.exists(self.path):
+            out["file_kb"] = os.path.getsize(self.path) // 1024
+        for t in ("searches", "fingerprints", "history", "hidden_sellers"):
+            out[t] = self.db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+        return out

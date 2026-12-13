@@ -101,11 +101,38 @@ def test_stranger_ignored(tmp_path):
 
 def test_hide_seller_from_notification(tmp_path):
     store, session, bot, dp = _setup(tmp_path)
-    fid = store.add_find(search_id=1, search_name="A", chat_id=-1, msg_id=1, grouped_id=None,
+    fid = store.add_history(search_id=1, search_name="A", chat_id=-1, msg_id=1, grouped_id=None,
                          chat_title="Чат", seller_key="u:7", seller_label="Вася", link=None,
-                         price=None, tokens=frozenset({"a"}), excerpt="x", kind="new")
+                         price=None, excerpt="x", kind="new")
     asyncio.run(dp.feed_update(bot, cb(f"hs:{fid}")))
     assert store.is_hidden("u:7")
     rowid = store.hidden_sellers()[0][0]
     asyncio.run(dp.feed_update(bot, cb(f"hu:{rowid}")))
     assert not store.is_hidden("u:7")
+
+
+def test_settings_menus_built_from_registry(tmp_path):
+    store, session, bot, dp = _setup(tmp_path)
+    sid = store.add_search("A", ["a"])
+    store.mark_backfilled([sid])
+
+    async def go():
+        await dp.feed_update(bot, cb("set"))
+        await dp.feed_update(bot, cb("g:include_private:t"))
+        await dp.feed_update(bot, cb("g:dedup_days:0"))       # 7 дней
+        await dp.feed_update(bot, cb("g:history_days:2"))     # 180 дней
+        await dp.feed_update(bot, cb(f"sg:{sid}"))
+        await dp.feed_update(bot, cb(f"ss:{sid}:backfill_hours:2"))   # 3 дня
+        await dp.feed_update(bot, cb(f"sb:{sid}"))
+        await dp.feed_update(bot, cb("ps"))
+
+    asyncio.run(go())
+    assert store.setting("include_private") is True
+    assert store.setting("dedup_days") == 7
+    assert store.setting("history_days") == 180
+    assert store.search_setting(sid, "backfill_hours") == 72
+    assert store.pending_backfill() == [sid]
+    assert store.setting("paused") is True
+    texts = [getattr(m, "text", "") or "" for m in session.sent]
+    assert any("Хранить историю находок" in t for t in texts)
+    assert any("3 дня" in t for t in texts)

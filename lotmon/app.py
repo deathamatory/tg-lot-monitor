@@ -26,7 +26,7 @@ log = logging.getLogger("lotmon")
 
 COVERED_KEY = "covered_until"   # до какого момента все сообщения точно просмотрены
 SWEEP_SECONDS = 300             # страховка: раз в 5 минут перечитываем чаты с новыми сообщениями
-HISTORY_DAYS = 180
+MAINTENANCE_SECONDS = 6 * 3600  # чистка старого; сжатие файла — не чаще раза в сутки
 
 
 class Monitor:
@@ -44,9 +44,9 @@ class Monitor:
         self._rules_version = -1
 
     def rules(self) -> list:
-        if self._rules_version != self.store.version:
+        if self._rules_version != self.store.rules_version:
             self._rules = [s.rule() for s in self.store.searches(only_enabled=True)]
-            self._rules_version = self.store.version
+            self._rules_version = self.store.rules_version
         return self._rules
 
     # --- фильтр чатов ----------------------------------------------------
@@ -57,7 +57,7 @@ class Monitor:
         if kind == "bot":
             return False
         if kind == "private":
-            return bool(self.store.get("include_private", False))
+            return bool(self.store.setting("include_private"))
         return True
 
     # --- обработка одного сообщения ----------------------------------------
@@ -142,19 +142,41 @@ class Monitor:
             except Exception:
                 log.exception("sweep failed")
 
+    async def backfill(self) -> None:
+        """Новый поиск один раз проверяет прошлые объявления за срок из своих настроек
+        (backfill_hours). Поиски с одинаковым сроком проверяются одним проходом."""
+        pending = self.store.pending_backfill()
+        groups: dict[int, list[int]] = {}
+        for sid in pending:
+            groups.setdefault(self.store.search_setting(sid, "backfill_hours"), []).append(sid)
+        for hours, ids in sorted(groups.items()):
+            if hours > 0:
+                await self.catch_up(time.time() - hours * 3600, only=set(ids),
+                                    label=f"backfill {hours}h")
+            self.store.mark_backfilled(ids)
+
     async def backfill_loop(self) -> None:
-        """Новый поиск (и каждый поиск после обновления программы) один раз проверяет
-        объявления за последние BACKFILL_HOURS часов. Дальше — только новые."""
         while True:
-            pending = self.store.pending_backfill()
-            if pending:
-                try:
-                    await self.catch_up(time.time() - self.cfg.backfill_hours * 3600,
-                                        only=set(pending), label="backfill")
-                    self.store.mark_backfilled(pending)
-                except Exception:
-                    log.exception("backfill failed")
+            try:
+                await self.backfill()
+            except Exception:
+                log.exception("backfill failed")
             await asyncio.sleep(15)
+
+    def maintenance(self) -> None:
+        removed = self.store.cleanup()
+        vacuumed = self.store.vacuum_if_due()
+        log.info("db: %s; removed fingerprints %d, history %d%s",
+                 ", ".join(f"{k}={v}" for k, v in self.store.stats().items()),
+                 removed["fingerprints"], removed["history"], "; vacuumed" if vacuumed else "")
+
+    async def maintenance_loop(self) -> None:
+        while True:
+            try:
+                self.maintenance()
+            except Exception:
+                log.exception("maintenance failed")
+            await asyncio.sleep(MAINTENANCE_SECONDS)
 
     async def keep_covered(self, started: float, catchup_done: asyncio.Event) -> None:
         await catchup_done.wait()
@@ -198,7 +220,7 @@ class Monitor:
         catchup_done.set()
         backfill = asyncio.create_task(self.backfill_loop())
         sweep = asyncio.create_task(self.sweep_loop())
-        store.prune(time.time() - HISTORY_DAYS * 86400)
+        maintenance = asyncio.create_task(self.maintenance_loop())
 
         try:
             if cfg.run_seconds > 0:
@@ -209,6 +231,7 @@ class Monitor:
             keeper.cancel()
             backfill.cancel()
             sweep.cancel()
+            maintenance.cancel()
             store.set(COVERED_KEY, time.time() - 30)
             try:
                 await dp.stop_polling()

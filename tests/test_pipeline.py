@@ -51,7 +51,7 @@ def test_hidden_seller_and_pause_and_exclusion(store):
     store.hide_seller("u:1", "Вася")
     assert process(store, post(1)) is None
     assert process(store, post(2, text="Куплю rtx 3060", seller="u:3")) is None
-    store.set("paused", True)
+    store.set_setting("paused", True)
     assert process(store, post(3, seller="u:4")) is None
 
 

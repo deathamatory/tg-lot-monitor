@@ -13,6 +13,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from . import settings as S
 from .matcher import PatternError, parse_pattern
 from .storage import Store
 
@@ -38,7 +39,7 @@ def kb(*rows) -> InlineKeyboardMarkup:
 def main_menu(store: Store) -> tuple[str, InlineKeyboardMarkup]:
     searches = store.searches()
     on = sum(s.enabled for s in searches)
-    paused = store.get("paused", False)
+    paused = store.setting("paused")
     text = (f"<b>Монитор объявлений</b>\nПоисков: {len(searches)}, включено: {on}"
             + ("\n⏸ <b>На паузе</b>" if paused else ""))
     return text, kb(
@@ -60,8 +61,42 @@ def search_view(store: Store, sid: int) -> tuple[str, InlineKeyboardMarkup]:
     return text, kb(
         [("⛔ Выключить" if s.enabled else "✅ Включить", f"st:{sid}"), ("✏️ Название", f"sr:{sid}")],
         [("🔤 Шаблоны", f"sp:{sid}:i"), ("🚫 Исключения", f"sp:{sid}:e")],
+        [("⚙️ Настройки поиска", f"sg:{sid}")],
         [("🗑 Удалить", f"sd:{sid}"), ("« Поиски", "sl")],
     )
+
+
+# --- настройки: экраны строятся по реестру settings.py ------------------------
+def setting_rows(specs: list[S.Setting], value_of, prefix: str) -> tuple[list[str], list]:
+    """Строки текста «Название: значение» и кнопки. callback: <prefix><key>:<t | номер варианта>."""
+    lines, rows = [], []
+    for spec in specs:
+        value = value_of(spec.key)
+        lines.append(f"{escape(spec.title)}: <b>{escape(spec.label(value))}</b>"
+                     + (f"\n<i>{escape(spec.hint)}</i>" if spec.hint else ""))
+        if spec.is_bool:
+            rows.append([(("✅ " if value else "⬜ ") + spec.title, f"{prefix}{spec.key}:t")])
+        else:
+            rows.append([(("• " if v == value else "") + label, f"{prefix}{spec.key}:{i}")
+                         for i, (v, label) in enumerate(spec.choices)])
+    return lines, rows
+
+
+def apply_setting(spec: S.Setting, current, arg: str):
+    """Новое значение по нажатой кнопке."""
+    if spec.is_bool:
+        return not current
+    return spec.choices[int(arg)][0]
+
+
+def search_settings_view(store: Store, sid: int) -> tuple[str, InlineKeyboardMarkup]:
+    s = store.search(sid)
+    if not s:
+        return "Поиск удалён.", kb([("« Поиски", "sl")])
+    lines, rows = setting_rows(S.of_scope(S.SEARCH, menu_only=True),
+                               lambda key: store.search_setting(sid, key), f"ss:{sid}:")
+    text = f"<b>Настройки: {escape(s.name)}</b>\n\n" + "\n\n".join(lines)
+    return text, kb(*rows, [("🔁 Проверить прошлые сейчас", f"sb:{sid}")], [("« Назад", f"so:{sid}")])
 
 
 def patterns_view(store: Store, sid: int, kind: str) -> tuple[str, InlineKeyboardMarkup]:
@@ -106,15 +141,8 @@ def hidden_view(store: Store) -> tuple[str, InlineKeyboardMarkup]:
 
 
 def settings_view(store: Store) -> tuple[str, InlineKeyboardMarkup]:
-    private = store.get("include_private", False)
-    days = store.get("dedup_days", 30)
-    text = (f"<b>Настройки</b>\nЛичные переписки: {'ищу' if private else 'не ищу'}\n"
-            f"Помню объявления для поиска повторов: {days} дн.")
-    return text, kb(
-        [(("✅" if private else "⬜") + " Искать в личке", "setp")],
-        [("Повторы: 7 дн", "setd:7"), ("30 дн", "setd:30"), ("90 дн", "setd:90")],
-        [("« Меню", "m")],
-    )
+    lines, rows = setting_rows(S.of_scope(S.GLOBAL, menu_only=True), store.setting, "g:")
+    return "<b>Настройки</b>\n\n" + "\n\n".join(lines), kb(*rows, [("« Меню", "m")])
 
 
 def check_patterns(lines: list[str]) -> tuple[list[str], list[str]]:
@@ -251,7 +279,7 @@ def build_router(store: Store, owner_id: int) -> Router:
 
     @r.callback_query(F.data == "ps")
     async def cb_pause(c: CallbackQuery):
-        store.set("paused", not store.get("paused", False))
+        store.set_setting("paused", not store.setting("paused"))
         await show(c, *main_menu(store))
 
     @r.callback_query(F.data.startswith("h:"))
@@ -271,15 +299,34 @@ def build_router(store: Store, owner_id: int) -> Router:
     async def cb_settings(c: CallbackQuery):
         await show(c, *settings_view(store))
 
-    @r.callback_query(F.data == "setp")
-    async def cb_set_private(c: CallbackQuery):
-        store.set("include_private", not store.get("include_private", False))
+    @r.callback_query(F.data.startswith("g:"))
+    async def cb_set_global(c: CallbackQuery):
+        _, key, arg = c.data.split(":")
+        spec = S.get(key)
+        store.set_setting(key, apply_setting(spec, store.setting(key), arg))
         await show(c, *settings_view(store))
 
-    @r.callback_query(F.data.startswith("setd:"))
-    async def cb_set_days(c: CallbackQuery):
-        store.set("dedup_days", int(c.data[5:]))
-        await show(c, *settings_view(store))
+    @r.callback_query(F.data.startswith("sg:"))
+    async def cb_search_settings(c: CallbackQuery):
+        await show(c, *search_settings_view(store, int(c.data[3:])))
+
+    @r.callback_query(F.data.startswith("ss:"))
+    async def cb_set_search(c: CallbackQuery):
+        _, sid, key, arg = c.data.split(":")
+        sid, spec = int(sid), S.get(key)
+        if store.search(sid):
+            store.set_search_setting(sid, key, apply_setting(spec, store.search_setting(sid, key), arg))
+        await show(c, *search_settings_view(store, sid))
+
+    @r.callback_query(F.data.startswith("sb:"))
+    async def cb_backfill_again(c: CallbackQuery):
+        sid = int(c.data[3:])
+        if store.search_setting(sid, "backfill_hours") == 0:
+            await c.answer("Сначала выбери срок проверки", show_alert=True)
+            return
+        store.mark_backfilled([sid], done=False)
+        await c.answer("Проверю прошлые объявления в ближайшую минуту. Уже присланные не повторятся.",
+                       show_alert=True)
 
     # --- кнопки под уведомлением -----------------------------------------
     def notif_kb(c: CallbackQuery, find_id: int, hidden: bool) -> InlineKeyboardMarkup:

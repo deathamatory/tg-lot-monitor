@@ -11,9 +11,14 @@ _TOKEN = re.compile(r"[^\W_]{2,}")
 _URL = re.compile(r"https?://\S+|t\.me/\S+|@\w+")
 
 
+MAX_TOKENS = 150  # для сравнения хватает начала объявления; так отпечаток не растёт
+
+
 def tokens(text: str) -> frozenset[str]:
+    """Первые MAX_TOKENS разных слов объявления."""
     t = _URL.sub(" ", (text or "").lower().replace("ё", "е"))
-    return frozenset(_TOKEN.findall(t))
+    unique = dict.fromkeys(_TOKEN.findall(t))
+    return frozenset(list(unique)[:MAX_TOKENS])
 
 
 def similarity(a: frozenset[str], b: frozenset[str]) -> float:

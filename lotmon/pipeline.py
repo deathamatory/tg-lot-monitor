@@ -10,7 +10,6 @@ from .matcher import match_searches
 from .price import Price, parse_price
 from .storage import Store
 
-DEFAULT_DEDUP_DAYS = 30
 EXCERPT_LEN = 300
 
 
@@ -42,7 +41,7 @@ def process(store: Store, post: Post, now: float | None = None,
             max_age_seconds: float | None = None,
             only_search_ids: set[int] | None = None) -> Decision | None:
     now = now or time.time()
-    if store.get("paused", False) or not post.text:
+    if store.setting("paused") or not post.text:
         return None
     if max_age_seconds is not None and post.date < now - max_age_seconds:
         return None  # старое объявление
@@ -58,7 +57,7 @@ def process(store: Store, post: Post, now: float | None = None,
 
     toks = tokens(post.text)
     price = parse_price(post.text)
-    days = store.get("dedup_days", DEFAULT_DEDUP_DAYS)
+    days = store.setting("dedup_days")
     verdict = judge(post.seller_key, toks, price, store.past_finds(now - days * 86400))
     if post.is_edit and verdict.kind == "new" and store.already_seen(post.chat_id, post.msg_id, None):
         return None  # правка уже присланного объявления без снижения цены
@@ -67,12 +66,16 @@ def process(store: Store, post: Post, now: float | None = None,
         return None
 
     names = [r.name for r in matched]
-    status = "skipped" if verdict.kind == "repeat" else "sent"
-    find_id = store.add_find(
+    # отпечаток запоминаем всегда (и для повтора — чтобы узнать его в следующий раз),
+    # в историю попадает только присланное
+    store.add_fingerprint(chat_id=post.chat_id, msg_id=post.msg_id, grouped_id=post.grouped_id,
+                          seller_key=post.seller_key, price=price, tokens=toks,
+                          commit=verdict.kind == "repeat")
+    if verdict.kind == "repeat":
+        return None
+    find_id = store.add_history(
         search_id=matched[0].id, search_name=", ".join(names), chat_id=post.chat_id,
         msg_id=post.msg_id, grouped_id=post.grouped_id, chat_title=post.chat_title,
         seller_key=post.seller_key, seller_label=post.seller_label, link=post.link,
-        price=price, tokens=toks, excerpt=post.text[:EXCERPT_LEN], kind=verdict.kind, status=status)
-    if verdict.kind == "repeat":
-        return None
+        price=price, excerpt=post.text[:EXCERPT_LEN], kind=verdict.kind)
     return Decision(find_id, names, verdict, price)
