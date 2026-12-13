@@ -1,4 +1,5 @@
-# Монитор живёт ~14 минут, GitHub запускает его каждые 15 минут.
+# Монитор живёт ~14 минут и в конце сам запускает следующий запуск, так что работает подряд.
+# Расписание раз в 15 минут — запасной вариант, если цепочка оборвалась (GitHub часто его задерживает).
 # Состояние (поиски, история, скрытые продавцы) хранится зашифрованным в ветке `data`.
 # Работает, только если в Settings → Secrets and variables → Actions → Variables есть LOTMON = on.
 # Так расписание не тратит минуты, пока всё не настроено, и это же выключатель.
@@ -11,6 +12,7 @@ on:
 
 permissions:
   contents: write
+  actions: write   # чтобы запуск мог запустить следующий
 
 concurrency:
   group: monitor
@@ -72,3 +74,12 @@ jobs:
           git -c user.name="lotmon" -c user.email="lotmon@users.noreply.github.com" commit -qm "state"
           git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:data
           echo "state saved"
+
+      - name: Start next run
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/monitor.yml/dispatches" \
+            -f ref="${GITHUB_REF_NAME}"
+          echo "next run requested"
