@@ -52,7 +52,7 @@ def make(tmp_path):
     mon.notifier = FakeNotifier()
     mon.skip_chat_ids = set()
     mon.lock = asyncio.Lock()
-    mon.stats = {"checked": 0, "sent": 0}
+    mon.stats = {"checked": 0, "matched": 0, "sent": 0}
     mon._rules, mon._rules_version = [], -1
     return mon, vasya
 
@@ -137,3 +137,20 @@ def test_backfill_sends_last_day_only_for_new_search(tmp_path):
     sent = [post.text for _, post in mon.notifier.sent]
     assert sent == ["Pixel 10 pro отдам"]  # RTX уже проверен раньше, старое не берём
     assert mon.store.pending_backfill() == []
+
+
+def test_sweep_picks_messages_missed_by_live_stream(tmp_path, monkeypatch):
+    import lotmon.app as app
+    monkeypatch.setattr(app, "SWEEP_SECONDS", 0.05)
+    mon, vasya = make(tmp_path)
+    m = message("Продам RTX 3060", mid=1)
+    m._sender, m._sender_id = vasya, 7
+    mon.reader = HistoryReader({7: vasya}, [Dialog(channel(), [m])])
+
+    async def go():
+        task = asyncio.create_task(mon.sweep_loop())
+        await asyncio.sleep(1.2)
+        task.cancel()
+
+    asyncio.run(go())
+    assert len(mon.notifier.sent) == 1  # второй проход не прислал повтор

@@ -25,6 +25,7 @@ from .storage import Store
 log = logging.getLogger("lotmon")
 
 COVERED_KEY = "covered_until"   # до какого момента все сообщения точно просмотрены
+SWEEP_SECONDS = 300             # страховка: раз в 5 минут перечитываем чаты с новыми сообщениями
 HISTORY_DAYS = 180
 
 
@@ -38,7 +39,7 @@ class Monitor:
         self.notifier: Notifier | None = None
         self.skip_chat_ids: set[int] = set()
         self.lock = asyncio.Lock()
-        self.stats = {"checked": 0, "sent": 0}
+        self.stats = {"checked": 0, "matched": 0, "sent": 0}
         self._rules: list = []
         self._rules_version = -1
 
@@ -72,6 +73,7 @@ class Monitor:
         age = time.time() - msg.date.timestamp()
         if is_edit and age > 3600 and not self.store.already_seen(msg.chat_id, msg.id, None):
             return  # правка (или реакция) на старом сообщении, которое мы не присылали
+        self.stats["matched"] += 1
         post = await build_post(self.reader, msg, chat, is_edit=is_edit)
         async with self.lock:  # одно сообщение за раз: дедупликация без гонок
             decision = process(self.store, post, max_age_seconds=max_age, only_search_ids=only)
@@ -100,7 +102,7 @@ class Monitor:
     async def catch_up(self, since: float, only: set[int] | None = None, label: str = "catch-up") -> None:
         """Проходим диалоги с новыми сообщениями после since и смотрим их историю.
         only — проверять только эти поиски (для первичной проверки нового поиска)."""
-        dialogs = 0
+        dialogs = read = 0
         async for dialog in self.reader.iter_dialogs():
             if dialog.date is None or dialog.date.timestamp() < since:
                 continue  # закреплённые идут первыми, поэтому не прерываемся
@@ -118,13 +120,27 @@ class Monitor:
             except Exception:
                 log.exception("history read failed")
                 continue
+            read += len(batch)
             for msg in reversed(batch):
                 try:
                     await self.handle(msg, dialog.entity, max_age=time.time() - since + 60, only=only)
                 except Exception:
                     log.exception("catch-up message failed")
             await asyncio.sleep(0.4)  # бережём лимиты Telegram
-        log.info("%s: %d chats with new messages", label, dialogs)
+        log.info("%s: %d chats with new messages, %d messages read", label, dialogs, read)
+
+    async def sweep_loop(self) -> None:
+        """Telegram присылает обновления не из всех каналов (особенно больших и неактивных),
+        поэтому кроме живого потока периодически проходим чаты с новыми сообщениями."""
+        last = time.time()
+        while True:
+            await asyncio.sleep(SWEEP_SECONDS)
+            start = time.time()
+            try:
+                await self.catch_up(last - 60, label="sweep")
+                last = start
+            except Exception:
+                log.exception("sweep failed")
 
     async def backfill_loop(self) -> None:
         """Новый поиск (и каждый поиск после обновления программы) один раз проверяет
@@ -181,6 +197,7 @@ class Monitor:
             log.info("first run: catch-up skipped, only new messages from now on")
         catchup_done.set()
         backfill = asyncio.create_task(self.backfill_loop())
+        sweep = asyncio.create_task(self.sweep_loop())
         store.prune(time.time() - HISTORY_DAYS * 86400)
 
         try:
@@ -191,6 +208,7 @@ class Monitor:
         finally:
             keeper.cancel()
             backfill.cancel()
+            sweep.cancel()
             store.set(COVERED_KEY, time.time() - 30)
             try:
                 await dp.stop_polling()
@@ -199,7 +217,8 @@ class Monitor:
             await asyncio.gather(polling, return_exceptions=True)
             await self.reader.disconnect()
             await self.bot.session.close()
-            log.info("done: checked %(checked)d messages, sent %(sent)d", self.stats)
+            log.info("done: checked %(checked)d messages, matched %(matched)d, sent %(sent)d",
+                     self.stats)
 
 
 async def run(cfg: Config) -> None:
