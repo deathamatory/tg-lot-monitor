@@ -60,19 +60,21 @@ class Monitor:
         return True
 
     # --- обработка одного сообщения ----------------------------------------
-    async def handle(self, msg, chat, is_edit: bool = False, max_age: float | None = None) -> None:
+    async def handle(self, msg, chat, is_edit: bool = False, max_age: float | None = None,
+                     only: set[int] | None = None) -> None:
         if msg.out or not msg.message or not self.chat_allowed(chat):
             return
         self.stats["checked"] += 1
         # сначала дешёвая проверка текста, чтобы не дёргать Telegram зря
-        if not any(rule.matches(msg.message) for rule in self.rules()):
+        if not any(rule.matches(msg.message) for rule in self.rules()
+                   if only is None or rule.id in only):
             return
         age = time.time() - msg.date.timestamp()
         if is_edit and age > 3600 and not self.store.already_seen(msg.chat_id, msg.id, None):
             return  # правка (или реакция) на старом сообщении, которое мы не присылали
         post = await build_post(self.reader, msg, chat, is_edit=is_edit)
         async with self.lock:  # одно сообщение за раз: дедупликация без гонок
-            decision = process(self.store, post, max_age_seconds=max_age)
+            decision = process(self.store, post, max_age_seconds=max_age, only_search_ids=only)
             if not decision:
                 return
             photos = await download_photos(self.reader, msg)
@@ -95,8 +97,9 @@ class Monitor:
             log.exception("edited message failed")
 
     # --- догоняем пропущенное ---------------------------------------------
-    async def catch_up(self, since: float) -> None:
-        """Проходим диалоги с новыми сообщениями после since и смотрим их историю."""
+    async def catch_up(self, since: float, only: set[int] | None = None, label: str = "catch-up") -> None:
+        """Проходим диалоги с новыми сообщениями после since и смотрим их историю.
+        only — проверять только эти поиски (для первичной проверки нового поиска)."""
         dialogs = 0
         async for dialog in self.reader.iter_dialogs():
             if dialog.date is None or dialog.date.timestamp() < since:
@@ -106,7 +109,7 @@ class Monitor:
             dialogs += 1
             batch = []
             try:
-                async for msg in self.reader.iter_messages(dialog.entity, limit=300):
+                async for msg in self.reader.iter_messages(dialog.entity, limit=1000):
                     if msg.date.timestamp() < since:
                         break
                     batch.append(msg)
@@ -117,11 +120,25 @@ class Monitor:
                 continue
             for msg in reversed(batch):
                 try:
-                    await self.handle(msg, dialog.entity, max_age=time.time() - since + 60)
+                    await self.handle(msg, dialog.entity, max_age=time.time() - since + 60, only=only)
                 except Exception:
                     log.exception("catch-up message failed")
             await asyncio.sleep(0.4)  # бережём лимиты Telegram
-        log.info("catch-up: %d chats with new messages", dialogs)
+        log.info("%s: %d chats with new messages", label, dialogs)
+
+    async def backfill_loop(self) -> None:
+        """Новый поиск (и каждый поиск после обновления программы) один раз проверяет
+        объявления за последние BACKFILL_HOURS часов. Дальше — только новые."""
+        while True:
+            pending = self.store.pending_backfill()
+            if pending:
+                try:
+                    await self.catch_up(time.time() - self.cfg.backfill_hours * 3600,
+                                        only=set(pending), label="backfill")
+                    self.store.mark_backfilled(pending)
+                except Exception:
+                    log.exception("backfill failed")
+            await asyncio.sleep(15)
 
     async def keep_covered(self, started: float, catchup_done: asyncio.Event) -> None:
         await catchup_done.wait()
@@ -163,6 +180,7 @@ class Monitor:
         else:
             log.info("first run: catch-up skipped, only new messages from now on")
         catchup_done.set()
+        backfill = asyncio.create_task(self.backfill_loop())
         store.prune(time.time() - HISTORY_DAYS * 86400)
 
         try:
@@ -172,6 +190,7 @@ class Monitor:
                 await self.reader.run_until_disconnected()
         finally:
             keeper.cancel()
+            backfill.cancel()
             store.set(COVERED_KEY, time.time() - 30)
             try:
                 await dp.stop_polling()

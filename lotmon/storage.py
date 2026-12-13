@@ -89,8 +89,14 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.executescript(SCHEMA)
+        self._migrate()
         self.db.commit()
         self.version = 0  # растёт при любом изменении поисков, чтобы сбрасывать кэш правил
+
+    def _migrate(self) -> None:
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(searches)")}
+        if "backfilled" not in cols:  # 0 = ещё не проверяли объявления за прошлые сутки
+            self.db.execute("ALTER TABLE searches ADD COLUMN backfilled INTEGER NOT NULL DEFAULT 0")
 
     def close(self) -> None:
         self.db.commit()
@@ -150,6 +156,14 @@ class Store:
     def searches(self, only_enabled: bool = False) -> list[Search]:
         q = "SELECT id FROM searches" + (" WHERE enabled = 1" if only_enabled else "") + " ORDER BY id"
         return [s for s in (self.search(r["id"]) for r in self.db.execute(q).fetchall()) if s]
+
+    def pending_backfill(self) -> list[int]:
+        rows = self.db.execute("SELECT id FROM searches WHERE enabled = 1 AND backfilled = 0").fetchall()
+        return [r["id"] for r in rows]
+
+    def mark_backfilled(self, search_ids: list[int]) -> None:
+        self.db.executemany("UPDATE searches SET backfilled = 1 WHERE id = ?", [(i,) for i in search_ids])
+        self.db.commit()
 
     def rename_search(self, search_id: int, name: str) -> None:
         self.version += 1

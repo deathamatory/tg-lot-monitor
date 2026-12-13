@@ -87,3 +87,53 @@ def test_non_matching_and_outgoing_ignored(tmp_path):
     out.out = True
     asyncio.run(mon.handle(out, channel()))
     assert mon.notifier.sent == []
+
+
+class Dialog:
+    def __init__(self, entity, msgs):
+        self.entity, self.msgs = entity, msgs
+        self.date = max(m.date for m in msgs)
+
+
+class HistoryReader(FakeReader):
+    def __init__(self, users, dialogs):
+        super().__init__(users)
+        self.dialogs = dialogs
+
+    async def iter_dialogs(self):
+        for d in self.dialogs:
+            yield d
+
+    async def iter_messages(self, entity, limit=None):
+        for d in self.dialogs:
+            if d.entity is entity:
+                for m in sorted(d.msgs, key=lambda m: m.date, reverse=True):
+                    yield m
+
+
+def test_backfill_sends_last_day_only_for_new_search(tmp_path):
+    mon, vasya = make(tmp_path)
+    mon.cfg.backfill_hours = 24
+    now = dt.datetime.now(dt.timezone.utc)
+    fresh = message("Продам RTX 3080", mid=1)
+    fresh.date = now - dt.timedelta(hours=3)
+    old = message("Продам RTX 3090 другой текст совсем", mid=2)
+    old.date = now - dt.timedelta(hours=30)
+    pixel = message("Pixel 10 pro отдам", mid=3)
+    pixel.date = now - dt.timedelta(hours=2)
+    for m in (fresh, old, pixel):
+        m._sender, m._sender_id = vasya, 7
+    mon.reader = HistoryReader({7: vasya}, [Dialog(channel(), [fresh, old, pixel])])
+    rtx_id = mon.store.searches()[0].id
+    mon.store.mark_backfilled([rtx_id])
+    mon.store.add_search("Pixel", ["pixel 1?"])
+
+    async def go():
+        task = asyncio.create_task(mon.backfill_loop())
+        await asyncio.sleep(1)
+        task.cancel()
+
+    asyncio.run(go())
+    sent = [post.text for _, post in mon.notifier.sent]
+    assert sent == ["Pixel 10 pro отдам"]  # RTX уже проверен раньше, старое не берём
+    assert mon.store.pending_backfill() == []

@@ -76,3 +76,25 @@ def test_edit_with_price_drop(store):
 def test_disabled_search(store):
     store.set_enabled(store.searches()[0].id, False)
     assert process(store, post(1)) is None
+
+
+def test_only_search_ids_limits_matching(store):
+    other = store.add_search("Pixel", ["pixel 1?"])
+    assert process(store, post(1), only_search_ids={other}) is None
+    assert process(store, post(2, text="Pixel 10 pro", seller="u:5"), only_search_ids={other})
+
+
+def test_backfill_flags_and_migration(tmp_path):
+    import sqlite3
+    path = str(tmp_path / "old.sqlite")
+    db = sqlite3.connect(path)  # БД из прошлой версии, без колонки backfilled
+    db.executescript("CREATE TABLE searches (id INTEGER PRIMARY KEY, name TEXT NOT NULL, "
+                     "enabled INTEGER NOT NULL DEFAULT 1, created REAL NOT NULL);"
+                     "INSERT INTO searches VALUES (1, 'old', 1, 0);")
+    db.commit()
+    db.close()
+    s = Store(path)
+    assert s.pending_backfill() == [1]
+    s.mark_backfilled([1])
+    new = s.add_search("new", ["x"])
+    assert s.pending_backfill() == [new]

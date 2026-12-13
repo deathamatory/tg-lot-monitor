@@ -39,13 +39,15 @@ class Decision:
 
 
 def process(store: Store, post: Post, now: float | None = None,
-            max_age_seconds: float | None = None) -> Decision | None:
+            max_age_seconds: float | None = None,
+            only_search_ids: set[int] | None = None) -> Decision | None:
     now = now or time.time()
     if store.get("paused", False) or not post.text:
         return None
     if max_age_seconds is not None and post.date < now - max_age_seconds:
         return None  # старое объявление
-    rules = [s.rule() for s in store.searches(only_enabled=True)]
+    rules = [s.rule() for s in store.searches(only_enabled=True)
+             if only_search_ids is None or s.id in only_search_ids]
     matched = match_searches(rules, post.text)
     if not matched:
         return None
