@@ -1,39 +1,76 @@
-# Монитор живёт ~14 минут и в конце сам запускает следующий запуск, так что работает подряд.
-# Расписание раз в 15 минут — запасной вариант, если цепочка оборвалась (GitHub часто его задерживает).
-# Состояние (поиски, история, скрытые продавцы) хранится зашифрованным в ветке `data`.
-# Работает, только если в Settings → Secrets and variables → Actions → Variables есть LOTMON = on.
-# Так расписание не тратит минуты, пока всё не настроено, и это же выключатель.
+# Режим GitHub Actions: запуск живёт RUN_SECONDS (по умолчанию 10 минут): догоняет пропущенное,
+# слушает чаты и отвечает на кнопки. В конце сам ставит следующий запуск, который ждёт
+# в окружении `hourly` столько, сколько там задано в Wait timer (раннер при этом не занят).
+# Расписание — запасной вариант, если цепочка оборвалась (у GitHub оно часто не срабатывает).
+#
+# Настройки (Settings → Secrets and variables → Actions → Variables):
+#   LOTMON = on        — включено; любое другое значение выключает всё
+#   RUN_SECONDS = 600  — сколько живёт один запуск (необязательно)
+# Интервал: Settings → Environments → hourly → Wait timer (минуты между запусками).
+# На своём сервере всё это не нужно: там бот работает без перерывов (RUN_SECONDS=0).
 name: monitor
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "17 * * * *"
   workflow_dispatch:
+    inputs:
+      wait:
+        description: "Подождать интервал из окружения hourly перед запуском"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
-  actions: write   # чтобы запуск мог запустить следующий
-
-concurrency:
-  group: monitor
-  cancel-in-progress: false
+  actions: write   # чтобы запуск мог поставить следующий
 
 jobs:
-  run:
-    if: vars.LOTMON == 'on'
+  wait:
+    # пауза между запусками без раннера: GitHub держит задачу, пока не истечёт Wait timer окружения
+    if: vars.LOTMON == 'on' && inputs.wait
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    environment: hourly
+    timeout-minutes: 2
     steps:
+      - run: echo "interval passed"
+
+  run:
+    needs: wait
+    if: >-
+      !cancelled() && vars.LOTMON == 'on' &&
+      (needs.wait.result == 'success' || needs.wait.result == 'skipped')
+    concurrency:
+      group: monitor
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check for another chain
+        id: gate
+        # запуск по расписанию не нужен, если цепочка жива (кто-то уже ждёт или работает)
+        if: github.event_name == 'schedule'
+        run: |
+          n=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/monitor.yml/runs?per_page=30" \
+            --jq "[.workflow_runs[] | select(.id != ${GITHUB_RUN_ID})
+                   | select(.status | IN(\"queued\",\"in_progress\",\"waiting\",\"requested\",\"pending\"))] | length")
+          if [ "$n" -gt 0 ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; echo "chain is alive, skipping"; fi
+
       - uses: actions/checkout@v4
+        if: steps.gate.outputs.skip != 'true'
 
       - uses: actions/setup-python@v5
+        if: steps.gate.outputs.skip != 'true'
         with:
           python-version: "3.12"
           cache: pip
 
-      - run: pip install -r requirements.txt
+      - if: steps.gate.outputs.skip != 'true'
+        run: pip install -r requirements.txt
 
       - name: Load state
+        if: steps.gate.outputs.skip != 'true'
         env:
           DB_KEY: ${{ secrets.DB_KEY }}
         run: |
@@ -47,6 +84,7 @@ jobs:
           fi
 
       - name: Run
+        if: steps.gate.outputs.skip != 'true'
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -54,15 +92,14 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           OWNER_ID: ${{ secrets.OWNER_ID }}
           DB_PATH: data/lotmon.sqlite
-          RUN_SECONDS: "840"
+          RUN_SECONDS: ${{ vars.RUN_SECONDS || '600' }}
           PYTHONUNBUFFERED: "1"
         run: python -m lotmon run
 
       - name: Save state
-        if: always()
+        if: always() && steps.gate.outputs.skip != 'true'
         env:
           DB_KEY: ${{ secrets.DB_KEY }}
-          GH_TOKEN: ${{ github.token }}
         run: |
           [ -f data/lotmon.sqlite ] || { echo "nothing to save"; exit 0; }
           python -m lotmon encrypt data/lotmon.sqlite "$RUNNER_TEMP/lotmon.enc"
@@ -75,11 +112,14 @@ jobs:
           git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:data
           echo "state saved"
 
-      - name: Start next run
-        if: success()
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Queue next run
+        # ставим следующий запуск, если его ещё нет (иначе цепочки задвоятся)
+        if: "!cancelled() && steps.gate.outputs.skip != 'true'"
         run: |
+          n=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/monitor.yml/runs?per_page=30" \
+            --jq "[.workflow_runs[] | select(.id != ${GITHUB_RUN_ID})
+                   | select(.status | IN(\"queued\",\"in_progress\",\"waiting\",\"requested\",\"pending\"))] | length")
+          if [ "$n" -gt 0 ]; then echo "next run already queued"; exit 0; fi
           gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/monitor.yml/dispatches" \
-            -f ref="${GITHUB_REF_NAME}"
-          echo "next run requested"
+            -f ref="${GITHUB_REF_NAME}" -f 'inputs[wait]=true'
+          echo "next run queued"
