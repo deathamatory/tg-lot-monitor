@@ -1,0 +1,14 @@
+# Постоянная работа на своём сервере: sudo docker compose up -d
+# Сам перезапускается после падения и после перезагрузки машины.
+services:
+  lotmon:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/data          # база SQLite лежит в папке data рядом с этим файлом
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -62,21 +62,19 @@
 
 ## Свой сервер или компьютер
 
-Работает без перерывов, уведомления приходят сразу.
+Работает без перерывов, уведомления приходят сразу. Пошаговая инструкция для бесплатного сервера Oracle Cloud: [docs/oracle.md](docs/oracle.md).
 
 ```
-cp .env.example .env    # заполнить
-docker build -t lotmon .
-docker run -d --name lotmon --restart unless-stopped --env-file .env -v lotmon-data:/data lotmon
+cp .env.example .env              # заполнить
+./scripts/fetch-state.sh          # необязательно: перенести базу с GitHub (нужен DB_KEY)
+sudo docker compose up -d         # сам перезапускается после сбоя и перезагрузки
 ```
 
-Подойдёт бесплатная виртуалка Oracle Cloud Always Free. Cloudflare Workers не подходят: они не держат постоянное соединение с Telegram.
+Cloudflare Workers не подходят: они не держат постоянное соединение с Telegram.
 
 Без Docker: `pip install -r requirements.txt`, задать переменные из `.env.example`, `python -m lotmon run`.
 
-Чтобы перенести данные с GitHub: скачай `lotmon.enc` из ветки `data` и выполни `DB_KEY=... python -m lotmon decrypt lotmon.enc data/lotmon.sqlite`.
-
-Важно: одновременно может работать только одна копия, иначе бот будет конфликтовать. Перед запуском на сервере поставь переменную `LOTMON` = `off`.
+Важно: одновременно может работать только одна копия, иначе бот будет конфликтовать, а Telegram может сбросить сессию. Перед запуском на сервере поставь переменную `LOTMON` = `off` и дождись конца текущего запуска в Actions.
 
 ## Разработка
 
