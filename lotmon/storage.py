@@ -38,6 +38,7 @@ class Search:
 @dataclass
 class Find:
     id: int
+    chat_id: int
     search_name: str | None
     chat_title: str | None
     seller_key: str | None
@@ -60,6 +61,7 @@ class Store:
         if applied:
             log.info("database migrated to version %d", applied[-1])
         self.rules_version = 0  # растёт при любом изменении поисков, чтобы сбрасывать кэш правил
+        self._hidden_chats: set[int] | None = None  # кэш: проверяется на каждое сообщение
 
     def close(self) -> None:
         self.db.commit()
@@ -207,6 +209,29 @@ class Store:
                                "ORDER BY created DESC").fetchall()
         return [(r["rowid"], r["label"] or r["key"]) for r in rows]
 
+    # --- скрытые каналы и группы: их вообще не читаем -----------------------
+    def hide_chat(self, chat_id: int, title: str | None) -> None:
+        self.db.execute("INSERT OR IGNORE INTO hidden_chats(chat_id, title, created) VALUES(?, ?, ?)",
+                        (chat_id, title, time.time()))
+        self.db.commit()
+        self._hidden_chats = None
+
+    def unhide_chat(self, chat_id: int) -> None:
+        self.db.execute("DELETE FROM hidden_chats WHERE chat_id = ?", (chat_id,))
+        self.db.commit()
+        self._hidden_chats = None
+
+    def is_chat_hidden(self, chat_id: int | None) -> bool:
+        if chat_id is None:
+            return False
+        if self._hidden_chats is None:
+            self._hidden_chats = {r[0] for r in self.db.execute("SELECT chat_id FROM hidden_chats")}
+        return chat_id in self._hidden_chats
+
+    def hidden_chats(self) -> list[tuple[int, str]]:
+        rows = self.db.execute("SELECT chat_id, title FROM hidden_chats ORDER BY created DESC").fetchall()
+        return [(r["chat_id"], r["title"] or str(r["chat_id"])) for r in rows]
+
     # --- отпечатки: уже виденное и поиск повторов ----------------------------
     def already_seen(self, chat_id: int, msg_id: int, grouped_id: int | None) -> bool:
         if self.db.execute("SELECT 1 FROM fingerprints WHERE chat_id = ? AND msg_id = ?",
@@ -274,7 +299,8 @@ class Store:
     @staticmethod
     def _find(r) -> Find:
         price = Price(r["price_amount"], r["price_currency"]) if r["price_amount"] else None
-        return Find(r["id"], r["search_name"], r["chat_title"], r["seller_key"], r["seller_label"],
+        return Find(r["id"], r["chat_id"], r["search_name"], r["chat_title"], r["seller_key"],
+                    r["seller_label"],
                     r["link"], price, r["excerpt"], r["kind"], r["status"], r["created"])
 
     # --- обслуживание: чтобы база не разрасталась -----------------------------
@@ -311,6 +337,6 @@ class Store:
         out = {"size_kb": page * pages // 1024}
         if self.path != ":memory:" and os.path.exists(self.path):
             out["file_kb"] = os.path.getsize(self.path) // 1024
-        for t in ("searches", "fingerprints", "history", "hidden_sellers"):
+        for t in ("searches", "fingerprints", "history", "hidden_sellers", "hidden_chats"):
             out[t] = self.db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
         return out

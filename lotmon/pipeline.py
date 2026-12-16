@@ -41,7 +41,7 @@ def process(store: Store, post: Post, now: float | None = None,
             max_age_seconds: float | None = None,
             only_search_ids: set[int] | None = None) -> Decision | None:
     now = now or time.time()
-    if store.setting("paused") or not post.text:
+    if store.setting("paused") or not post.text or store.is_chat_hidden(post.chat_id):
         return None
     if max_age_seconds is not None and post.date < now - max_age_seconds:
         return None  # старое объявление

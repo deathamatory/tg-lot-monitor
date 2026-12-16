@@ -172,3 +172,32 @@ def test_vacuum_once_a_day(tmp_path):
     assert store.vacuum_if_due(now + 3600) is False
     assert store.vacuum_if_due(now + 86400 + 1) is True
     assert store.stats()["size_kb"] > 0
+
+
+def test_v2_database_gets_hidden_chats_and_keeps_data(tmp_path):
+    """База на версии 2 (как на сервере сейчас) переходит на 3 без потерь."""
+    from lotmon.migrations import MIGRATIONS
+    path = str(tmp_path / "v2.sqlite")
+    db = sqlite3.connect(path)
+    for version, step in enumerate(MIGRATIONS[:2], start=1):
+        step(db)
+        db.execute(f"PRAGMA user_version = {version}")
+    db.execute("INSERT INTO searches(id, name, enabled, created) VALUES(1, 'Монитор', 1, 0)")
+    db.execute("INSERT INTO patterns(search_id, kind, text) VALUES(1, 'include', 'монитор')")
+    db.execute("INSERT INTO hidden_sellers VALUES('u:9', 'Спамер', 0)")
+    db.execute("INSERT INTO history(id, search_id, search_name, chat_id, msg_id, chat_title, "
+               "created) VALUES(3, 1, 'Монитор', -1005, 7, 'Новости', ?)", (time.time(),))
+    db.commit()
+    db.close()
+
+    store = Store(path)
+    assert store.db.execute("PRAGMA user_version").fetchone()[0] == LATEST
+    assert store.searches()[0].include == ["монитор"]
+    assert store.is_hidden("u:9")
+    f = store.find(3)
+    assert f.chat_id == -1005 and f.chat_title == "Новости"
+    assert store.hidden_chats() == []
+    store.hide_chat(f.chat_id, f.chat_title)
+    assert store.is_chat_hidden(-1005) and store.hidden_chats() == [(-1005, "Новости")]
+    store.unhide_chat(-1005)
+    assert not store.is_chat_hidden(-1005)

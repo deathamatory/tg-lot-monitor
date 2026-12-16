@@ -26,9 +26,23 @@ def contact_url(post: Post) -> str | None:
     return None
 
 
+def action_rows(find_id: int, has_seller: bool, seller_hidden: bool = False,
+                chat_hidden: bool = False) -> list[list[InlineKeyboardButton]]:
+    """Кнопки действий под уведомлением. После скрытия кнопка меняется на «Вернуть»."""
+    second = []
+    if has_seller:
+        second.append(InlineKeyboardButton(text="↩️ Вернуть продавца", callback_data=f"hx:{find_id}")
+                      if seller_hidden else
+                      InlineKeyboardButton(text="🙈 Скрыть продавца", callback_data=f"hs:{find_id}"))
+    second.append(InlineKeyboardButton(text="↩️ Вернуть канал", callback_data=f"hcx:{find_id}")
+                  if chat_hidden else
+                  InlineKeyboardButton(text="🔇 Скрыть канал", callback_data=f"hc:{find_id}"))
+    return [[InlineKeyboardButton(text="🗑 Убрать это объявление", callback_data=f"ni:{find_id}")],
+            second]
+
+
 def keyboard(find_id: int, post: Post, with_contact: bool = True) -> InlineKeyboardMarkup:
-    rows = [[InlineKeyboardButton(text="🙅 Не интересно", callback_data=f"ni:{find_id}"),
-             InlineKeyboardButton(text="🙈 Скрыть продавца", callback_data=f"hs:{find_id}")]]
+    rows = action_rows(find_id, has_seller=bool(post.seller_key))
     links = []
     url = contact_url(post)
     if with_contact and url:

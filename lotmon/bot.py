@@ -1,4 +1,4 @@
-"""Меню бота на кнопках: поиски, шаблоны, исключения, пауза, история, скрытые продавцы.
+"""Меню бота на кнопках: поиски, шаблоны, исключения, пауза, история, скрытые продавцы и каналы.
 
 Бот отвечает только владельцу (тому, чей аккаунт читает чаты). Состояние диалога
 («жду название», «жду шаблоны») хранится в БД, поэтому переживает перезапуск."""
@@ -15,6 +15,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from . import settings as S
 from .matcher import PatternError, parse_pattern
+from .notifier import action_rows
 from .storage import Store
 
 HELP = """<b>Как писать шаблоны</b>
@@ -45,7 +46,7 @@ def main_menu(store: Store) -> tuple[str, InlineKeyboardMarkup]:
     return text, kb(
         [("🔎 Мои поиски", "sl"), ("➕ Новый поиск", "na")],
         [("▶️ Возобновить" if paused else "⏸ Пауза", "ps"), ("🕘 История", "h:0")],
-        [("🙈 Скрытые продавцы", "hl"), ("⚙️ Настройки", "set")],
+        [("🙈 Скрытые", "hl"), ("⚙️ Настройки", "set")],
         [("❓ Шаблоны", "help")],
     )
 
@@ -131,13 +132,35 @@ def history_view(store: Store, offset: int) -> tuple[str, InlineKeyboardMarkup]:
     return "\n\n".join(lines), kb(nav, [("« Меню", "m")])
 
 
+HIDDEN_LIST_MAX = 40
+
+
 def hidden_view(store: Store) -> tuple[str, InlineKeyboardMarkup]:
-    sellers = store.hidden_sellers()
-    if not sellers:
-        return "Скрытых продавцов нет.", kb([("« Меню", "m")])
-    rows = [[(f"↩️ {label[:40]}", f"hu:{rowid}")] for rowid, label in sellers[:30]]
-    rows.append([("« Меню", "m")])
-    return "<b>Скрытые продавцы</b>\nНажми, чтобы вернуть.", kb(*rows)
+    sellers, chats = len(store.hidden_sellers()), len(store.hidden_chats())
+    text = ("<b>Скрытые</b>\n\n"
+            f"👤 Продавцы: {sellers}\nОт них не приходят объявления ни из одного чата.\n\n"
+            f"💬 Каналы и группы: {chats}\nБот их не читает вообще.\n\n"
+            "Открой список и нажми на строку, чтобы вернуть.")
+    return text, kb([(f"👤 Продавцы ({sellers})", "hl:s"), (f"💬 Каналы ({chats})", "hl:c")],
+                    [("« Меню", "m")])
+
+
+def hidden_list_view(store: Store, what: str) -> tuple[str, InlineKeyboardMarkup]:
+    if what == "s":
+        items = [(label, f"hu:{rowid}") for rowid, label in store.hidden_sellers()]
+        title, empty = "Скрытые продавцы", "Скрытых продавцов нет."
+    else:
+        items = [(name, f"hcu:{chat_id}") for chat_id, name in store.hidden_chats()]
+        title, empty = "Скрытые каналы и группы", "Скрытых каналов нет."
+    back = [("« Скрытые", "hl"), ("« Меню", "m")]
+    if not items:
+        return empty, kb(back)
+    rows = [[(f"↩️ {label[:40]}", data)] for label, data in items[:HIDDEN_LIST_MAX]]
+    more = len(items) - HIDDEN_LIST_MAX
+    text = (f"<b>{title}</b>\nНажми на строку, чтобы вернуть: объявления оттуда снова начнут приходить."
+            + (f"\n\nПоказаны последние {HIDDEN_LIST_MAX}, ещё {more} не поместились."
+               if more > 0 else ""))
+    return text, kb(*rows, back)
 
 
 def settings_view(store: Store) -> tuple[str, InlineKeyboardMarkup]:
@@ -290,10 +313,19 @@ def build_router(store: Store, owner_id: int) -> Router:
     async def cb_hidden(c: CallbackQuery):
         await show(c, *hidden_view(store))
 
+    @r.callback_query(F.data.startswith("hl:"))
+    async def cb_hidden_list(c: CallbackQuery):
+        await show(c, *hidden_list_view(store, c.data[3:]))
+
     @r.callback_query(F.data.startswith("hu:"))
     async def cb_unhide(c: CallbackQuery):
         store.unhide_seller_by_rowid(int(c.data[3:]))
-        await show(c, *hidden_view(store))
+        await show(c, *hidden_list_view(store, "s"))
+
+    @r.callback_query(F.data.startswith("hcu:"))
+    async def cb_unhide_chat(c: CallbackQuery):
+        store.unhide_chat(int(c.data[4:]))
+        await show(c, *hidden_list_view(store, "c"))
 
     @r.callback_query(F.data == "set")
     async def cb_settings(c: CallbackQuery):
@@ -329,50 +361,68 @@ def build_router(store: Store, owner_id: int) -> Router:
                        show_alert=True)
 
     # --- кнопки под уведомлением -----------------------------------------
-    def notif_kb(c: CallbackQuery, find_id: int, hidden: bool) -> InlineKeyboardMarkup:
-        """Оставляем ссылки, меняем первую строку."""
+    def notif_kb(c: CallbackQuery, f) -> InlineKeyboardMarkup:
+        """Ссылки оставляем как были, кнопки действий строим по текущему состоянию."""
         old = c.message.reply_markup.inline_keyboard if c.message.reply_markup else []
         links = [row for row in old if all(b.url for b in row)]
-        first = ([InlineKeyboardButton(text="↩️ Вернуть продавца", callback_data=f"hx:{find_id}")]
-                 if hidden else
-                 [InlineKeyboardButton(text="🙅 Не интересно", callback_data=f"ni:{find_id}"),
-                  InlineKeyboardButton(text="🙈 Скрыть продавца", callback_data=f"hs:{find_id}")])
-        return InlineKeyboardMarkup(inline_keyboard=[first, *links])
+        rows = action_rows(f.id, has_seller=bool(f.seller_key),
+                           seller_hidden=store.is_hidden(f.seller_key),
+                           chat_hidden=store.is_chat_hidden(f.chat_id))
+        return InlineKeyboardMarkup(inline_keyboard=[*rows, *links])
+
+    async def refresh(c: CallbackQuery, f, toast: str, alert: bool = True) -> None:
+        try:
+            await c.message.edit_reply_markup(reply_markup=notif_kb(c, f))
+        except TelegramBadRequest:
+            pass
+        await c.answer(toast, show_alert=alert)
 
     @r.callback_query(F.data.startswith("ni:"))
     async def cb_not_interesting(c: CallbackQuery):
         store.set_find_status(int(c.data[3:]), "hidden")
         try:
             await c.message.delete()
-            await c.answer("Убрал")
+            await c.answer("Убрал это объявление. Остальное от продавца и из канала будет приходить.")
         except TelegramBadRequest:
             await c.answer("Отметил как неинтересное")
 
     @r.callback_query(F.data.startswith("hs:"))
     async def cb_hide_seller(c: CallbackQuery):
-        fid = int(c.data[3:])
-        f = store.find(fid)
+        f = store.find(int(c.data[3:]))
         if not f or not f.seller_key:
             await c.answer("Не знаю, кто продавец", show_alert=True)
             return
         store.hide_seller(f.seller_key, f.seller_label or f.chat_title)
-        try:
-            await c.message.edit_reply_markup(reply_markup=notif_kb(c, fid, hidden=True))
-        except TelegramBadRequest:
-            pass
-        await c.answer("Продавец скрыт")
+        await refresh(c, f, f"Продавец {(f.seller_label or '')[:40]} скрыт: от него больше ничего не придёт "
+                            "ни из одного чата. Вернуть: Меню → Скрытые → Продавцы.")
 
     @r.callback_query(F.data.startswith("hx:"))
     async def cb_unhide_from_notification(c: CallbackQuery):
-        fid = int(c.data[3:])
-        f = store.find(fid)
+        f = store.find(int(c.data[3:]))
         if f and f.seller_key:
             store.unhide_seller(f.seller_key)
-        try:
-            await c.message.edit_reply_markup(reply_markup=notif_kb(c, fid, hidden=False))
-        except TelegramBadRequest:
-            pass
-        await c.answer("Продавец снова виден")
+            await refresh(c, f, "Продавец снова виден", alert=False)
+        else:
+            await c.answer("Продавец снова виден")
+
+    @r.callback_query(F.data.startswith("hc:"))
+    async def cb_hide_chat(c: CallbackQuery):
+        f = store.find(int(c.data[3:]))
+        if not f:
+            await c.answer("Не нашёл это объявление в истории", show_alert=True)
+            return
+        store.hide_chat(f.chat_id, f.chat_title)
+        await refresh(c, f, f"Канал «{(f.chat_title or str(f.chat_id))[:40]}» скрыт: бот его больше не читает. "
+                            "Вернуть: Меню → Скрытые → Каналы.")
+
+    @r.callback_query(F.data.startswith("hcx:"))
+    async def cb_unhide_chat_from_notification(c: CallbackQuery):
+        f = store.find(int(c.data[4:]))
+        if f:
+            store.unhide_chat(f.chat_id)
+            await refresh(c, f, "Канал снова читается", alert=False)
+        else:
+            await c.answer("Канал снова читается")
 
     # --- ввод текста по шагам --------------------------------------------
     @r.message(F.text)

@@ -6,7 +6,8 @@ from lotmon.price import Price
 
 def _post(text):
     return Post(chat_id=-1, msg_id=5, date=0, text=text, chat_title="Барахолка <Тбилиси>",
-                link="https://t.me/c/123/5", seller_label="Вася", seller_username="vasya")
+                link="https://t.me/c/123/5", seller_key="@vasya", seller_label="Вася",
+                seller_username="vasya")
 
 
 def test_compose_fits_limit_after_escaping():
@@ -20,5 +21,5 @@ def test_compose_fits_limit_after_escaping():
 def test_keyboard_buttons():
     kb = keyboard(7, _post("x"))
     flat = [b for row in kb.inline_keyboard for b in row]
-    assert [b.callback_data for b in flat if b.callback_data] == ["ni:7", "hs:7"]
+    assert [b.callback_data for b in flat if b.callback_data] == ["ni:7", "hs:7", "hc:7"]
     assert "https://t.me/vasya" in [b.url for b in flat]

@@ -126,9 +126,19 @@ def v2_settings_and_fingerprints(db: sqlite3.Connection) -> None:
     db.execute("CREATE INDEX history_created ON history(created)")
 
 
+def v3_hidden_chats(db: sqlite3.Connection) -> None:
+    """Скрытые каналы и группы: их бот вообще не читает. chat_id — как у Telethon
+    (у каналов и супергрупп с -100 в начале), тот же, что в history.chat_id."""
+    db.execute("""CREATE TABLE hidden_chats (
+        chat_id INTEGER PRIMARY KEY,
+        title TEXT,
+        created REAL NOT NULL)""")
+
+
 MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [
     v1_baseline,
     v2_settings_and_fingerprints,
+    v3_hidden_chats,
 ]
 LATEST = len(MIGRATIONS)
 

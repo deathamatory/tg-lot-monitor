@@ -136,3 +136,65 @@ def test_settings_menus_built_from_registry(tmp_path):
     texts = [getattr(m, "text", "") or "" for m in session.sent]
     assert any("Хранить историю находок" in t for t in texts)
     assert any("3 дня" in t for t in texts)
+
+
+def _find(store, chat_id=-1005, seller_key="@spam", title="Новости мониторинга"):
+    return store.add_history(search_id=1, search_name="Монитор", chat_id=chat_id, msg_id=1,
+                             grouped_id=None, chat_title=title, seller_key=seller_key,
+                             seller_label="@spam", link=None, price=None, excerpt="x", kind="new")
+
+
+def _buttons(markup):
+    return [b.callback_data for row in markup.inline_keyboard for b in row if b.callback_data]
+
+
+def test_notification_buttons_are_clear():
+    from lotmon.notifier import keyboard
+    from lotmon.pipeline import Post
+    p = Post(chat_id=-1005, msg_id=1, date=0, text="x", seller_key="u:7",
+             link="https://t.me/news/1")
+    texts = [b.text for row in keyboard(9, p).inline_keyboard for b in row]
+    assert texts[:3] == ["🗑 Убрать это объявление", "🙈 Скрыть продавца", "🔇 Скрыть канал"]
+    p.seller_key = None
+    assert "hs:9" not in _buttons(keyboard(9, p)) and "hc:9" in _buttons(keyboard(9, p))
+
+
+def test_hide_channel_from_notification_and_return(tmp_path):
+    from aiogram.methods import EditMessageReplyMarkup
+    store, session, bot, dp = _setup(tmp_path)
+    fid = _find(store)
+    asyncio.run(dp.feed_update(bot, cb(f"hc:{fid}")))
+    assert store.is_chat_hidden(-1005)
+    assert store.hidden_chats() == [(-1005, "Новости мониторинга")]
+    edits = [m for m in session.sent if isinstance(m, EditMessageReplyMarkup)]
+    assert f"hcx:{fid}" in _buttons(edits[-1].reply_markup)
+    alert = [m for m in session.sent if isinstance(m, AnswerCallbackQuery)][-1]
+    assert "больше не читает" in alert.text and "Скрытые" in alert.text
+
+    asyncio.run(dp.feed_update(bot, cb(f"hcx:{fid}")))
+    assert not store.is_chat_hidden(-1005)
+
+    # и через меню «Скрытые» → «Каналы»
+    store.hide_chat(-1005, "Новости мониторинга")
+    store.hide_seller("u:7", "Вася")
+
+    async def go():
+        await dp.feed_update(bot, cb("hl"))
+        await dp.feed_update(bot, cb("hl:c"))
+        await dp.feed_update(bot, cb("hcu:-1005"))
+        await dp.feed_update(bot, cb("hl:s"))
+
+    asyncio.run(go())
+    assert not store.is_chat_hidden(-1005)
+    assert store.is_hidden("u:7")
+    texts = [getattr(m, "text", "") or "" for m in session.sent]
+    assert any("Каналы и группы: 1" in t and "Продавцы: 1" in t for t in texts)
+    assert any("Скрытые продавцы" in t for t in texts)
+
+
+def test_not_interesting_remembers_nothing(tmp_path):
+    store, session, bot, dp = _setup(tmp_path)
+    fid = _find(store)
+    asyncio.run(dp.feed_update(bot, cb(f"ni:{fid}")))
+    assert store.find(fid).status == "hidden"
+    assert not store.is_chat_hidden(-1005) and not store.is_hidden("@spam")

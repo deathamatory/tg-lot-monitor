@@ -11,7 +11,7 @@ import time
 
 from aiogram import Bot, Dispatcher
 from aiogram.types import BotCommand
-from telethon import TelegramClient, events
+from telethon import TelegramClient, events, utils
 from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
 
@@ -53,6 +53,12 @@ class Monitor:
     def chat_allowed(self, chat) -> bool:
         if chat is None or getattr(chat, "id", None) in self.skip_chat_ids:
             return False
+        try:
+            peer_id = utils.get_peer_id(chat)
+        except Exception:
+            peer_id = None
+        if self.store.is_chat_hidden(peer_id):
+            return False  # скрыт кнопкой «Скрыть канал»
         kind = chat_kind(chat)
         if kind == "bot":
             return False
@@ -86,6 +92,8 @@ class Monitor:
                 log.info("sent: %s | %s", post.chat_title, post.text[:80])
 
     async def on_new(self, event) -> None:
+        if self.store.is_chat_hidden(event.chat_id):
+            return  # скрытый канал: даже не запрашиваем его данные
         try:
             await self.handle(event.message, await event.get_chat(),
                               max_age=self.cfg.max_catchup_hours * 3600)
@@ -93,6 +101,8 @@ class Monitor:
             log.exception("new message failed")
 
     async def on_edit(self, event) -> None:
+        if self.store.is_chat_hidden(event.chat_id):
+            return
         try:
             await self.handle(event.message, await event.get_chat(), is_edit=True)
         except Exception:
@@ -107,7 +117,7 @@ class Monitor:
             if dialog.date is None or dialog.date.timestamp() < since:
                 continue  # закреплённые идут первыми, поэтому не прерываемся
             if not self.chat_allowed(dialog.entity):
-                continue
+                continue  # в том числе скрытые каналы: их историю не запрашиваем
             dialogs += 1
             batch = []
             try:

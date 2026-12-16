@@ -171,3 +171,25 @@ def test_backfill_period_is_per_search(tmp_path):
     assert [post.text for _, post in mon.notifier.sent] == ["Продам RTX 3090 давно"]
     assert mon.notifier.sent[0][0].search_names == ["RTX"]
     assert mon.store.pending_backfill() == []
+
+
+def test_hidden_channel_not_read(tmp_path):
+    mon, vasya = make(tmp_path)
+    ch = channel(cid=556)
+    mon.store.hide_chat(-1000000000556, "Барахолка")   # id так, как его даёт Telethon
+    assert not mon.chat_allowed(ch)
+    msg = message("Продам RTX 3070 за 300$", cid=556)
+    msg._sender, msg._sender_id = vasya, 7
+    asyncio.run(mon.handle(msg, ch))
+    assert mon.notifier.sent == []
+
+    class Event:
+        chat_id = -1000000000556
+
+        async def get_chat(self):
+            raise AssertionError("скрытый канал не должен запрашиваться")
+
+    asyncio.run(mon.on_new(Event()))
+    asyncio.run(mon.on_edit(Event()))
+    mon.store.unhide_chat(-1000000000556)
+    assert mon.chat_allowed(ch)

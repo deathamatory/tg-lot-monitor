@@ -98,3 +98,12 @@ def test_backfill_flags_and_migration(tmp_path):
     s.mark_backfilled([1])
     new = s.add_search("new", ["x"])
     assert s.pending_backfill() == [new]
+
+
+def test_hidden_chat_skipped_other_chats_still_sent(store):
+    store.hide_chat(-100, "Новости")
+    assert process(store, post(1, chat=-100)) is None
+    assert process(store, post(2, chat=-200, seller="u:2")).verdict.kind == "new"
+    store.unhide_chat(-100)
+    assert process(store, post(3, chat=-100, seller="u:3",
+                               text=AD.replace("3070", "3080"))).verdict.kind == "new"
