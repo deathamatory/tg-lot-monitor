@@ -29,3 +29,9 @@ def test_is_lower():
     assert not is_lower(Price(100, "USD"), Price(120, "RUB"))
     assert not is_lower(Price(130, "USD"), Price(120, "USD"))
     assert not is_lower(None, Price(120, "USD"))
+
+
+def test_model_number_does_not_stick_to_price():
+    assert str(parse_price("RTX 3060 700 лари")) == "700 GEL"
+    assert str(parse_price("RTX3060 700₾")) == "700 GEL"
+    assert str(parse_price("RTX 3070 1 200 лари")) == "1 200 GEL"

@@ -129,6 +129,8 @@ def test_repeat_goes_to_fingerprints_not_history(tmp_path):
     first = Post(chat_id=-1, msg_id=1, date=now, text="Продам RTX 3080 отличная", seller_key="u:1")
     again = Post(chat_id=-2, msg_id=5, date=now, text="Продам RTX 3080 отличная", seller_key="u:1")
     assert process(store, first, now=now)
+    assert store.history() == []                      # ещё не ушло
+    store.card_sent(store.pending_sends(now + 1)[0], 100, False, True)
     assert process(store, again, now=now) is None
     assert len(store.history()) == 1
     assert store.already_seen(-2, 5, None)

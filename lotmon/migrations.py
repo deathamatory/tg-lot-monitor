@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from typing import Callable
 
@@ -135,10 +136,71 @@ def v3_hidden_chats(db: sqlite3.Connection) -> None:
         created REAL NOT NULL)""")
 
 
+def _glued_price(amount: float | None, words: set[str]) -> float | None:
+    """До версии 4 «RTX 3060 700 лари» читалось как 60 700: к цене прилипал хвост номера модели.
+    Возвращает настоящую цену или None, если ошибки нет."""
+    if not amount or amount != int(amount) or not 1000 < amount < 1_000_000:
+        return None
+    head, tail = divmod(int(amount), 1000)
+    glued = any(re.search(r"\d{4}$", w) and int(w[-3:]) == head for w in words)
+    return float(tail) if glued and tail and f"{tail:03d}" in words else None
+
+
+def _fix_glued_prices(db: sqlite3.Connection) -> None:
+    """Иначе после обновления такие объявления выглядели бы резко подешевевшими."""
+    for id_, chat_id, msg_id, amount, toks in db.execute(
+            "SELECT id, chat_id, msg_id, price_amount, tokens FROM fingerprints").fetchall():
+        fixed = _glued_price(amount, set(json.loads(toks)))
+        if fixed:
+            db.execute("UPDATE fingerprints SET price_amount = ? WHERE id = ?", (fixed, id_))
+            db.execute("UPDATE history SET price_amount = ? WHERE chat_id = ? AND msg_id = ? "
+                       "AND price_amount = ?", (fixed, chat_id, msg_id, amount))
+
+
+def v4_cards(db: sqlite3.Connection) -> None:
+    """Карточки (присланное ботом сообщение, которое можно дослать после сбоя и потом править)
+    и лоты, за которыми следят кнопкой «Слежу».
+
+    history.status теперь бывает и 'pending': решили прислать, но ещё не ушло. У уведомлений, присланных до этой версии,
+    карточки нет: их id в Telegram никто не записывал, поэтому править их нельзя."""
+    _fix_glued_prices(db)
+    db.execute("ALTER TABLE fingerprints ADD COLUMN find_id INTEGER")   # к какой находке относится
+    db.execute("""UPDATE fingerprints SET find_id = (
+        SELECT h.id FROM history h
+        WHERE h.chat_id = fingerprints.chat_id AND h.msg_id = fingerprints.msg_id)""")
+    db.execute("""CREATE TABLE cards (
+        find_id INTEGER PRIMARY KEY REFERENCES history(id) ON DELETE CASCADE,
+        post TEXT NOT NULL,                       -- объявление целиком (JSON), чтобы собрать текст заново
+        old_price_amount REAL,                    -- для снижения цены: сколько было
+        old_price_currency TEXT,
+        posts INTEGER NOT NULL DEFAULT 1,         -- сколько раз выложено
+        first_seen REAL NOT NULL,
+        last_price_amount REAL,                   -- цена в последнем перепосте
+        last_price_currency TEXT,
+        last_link TEXT,
+        message_id INTEGER,                       -- сообщение бота; NULL = не ушло или уже удалено
+        is_caption INTEGER NOT NULL DEFAULT 0,    -- текст в подписи к фото, а не отдельным сообщением
+        with_contact INTEGER NOT NULL DEFAULT 1,  -- есть ли кнопка «Написать продавцу»
+        photos_sent INTEGER NOT NULL DEFAULT 0,   -- альбом уже ушёл, осталось сообщение с текстом
+        dirty INTEGER NOT NULL DEFAULT 0,         -- карточку пора обновить
+        deleted INTEGER NOT NULL DEFAULT 0,       -- все известные посты этого лота удалены из чатов
+        moved_to INTEGER,                         -- по этому лоту уже пришла карточка новее
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_try REAL NOT NULL DEFAULT 0)""")
+    db.execute("CREATE INDEX history_status ON history(status)")
+    db.execute("CREATE INDEX fingerprints_find ON fingerprints(find_id)")
+    # «Слежу»: лот отслеживается, пока пользователь сам не отменит. find_id — свежая карточка лота
+    db.execute("""CREATE TABLE follows (
+        find_id INTEGER PRIMARY KEY REFERENCES history(id) ON DELETE CASCADE,
+        sold INTEGER NOT NULL DEFAULT 0,          -- продавец уже написал, что продано
+        created REAL NOT NULL)""")
+
+
 MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [
     v1_baseline,
     v2_settings_and_fingerprints,
     v3_hidden_chats,
+    v4_cards,
 ]
 LATEST = len(MIGRATIONS)
 

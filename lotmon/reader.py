@@ -7,7 +7,7 @@ import re
 from telethon import TelegramClient, utils
 from telethon.tl.types import Channel, Chat, MessageMediaPhoto, PeerChannel, PeerUser, User
 
-from .pipeline import Post
+from .post import Post
 
 _CONTACT = re.compile(r"(?:t\.me/|@)([A-Za-z][A-Za-z0-9_]{3,31})\b")
 _SKIP_USERNAMES = {"joinchat", "addlist", "share", "proxy", "c"}
@@ -84,6 +84,7 @@ async def build_post(client: TelegramClient, msg, chat, is_edit: bool = False) -
         grouped_id=msg.grouped_id,
         link=message_link(chat, msg.id),
         is_edit=is_edit,
+        reply_to=msg.reply_to_msg_id,
         **seller,
     )
 

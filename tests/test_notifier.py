@@ -1,7 +1,7 @@
-from lotmon.dedup import Verdict
 from lotmon.notifier import CAPTION_LIMIT, compose, keyboard
-from lotmon.pipeline import Decision, Post
+from lotmon.post import Post
 from lotmon.price import Price
+from lotmon.storage import Card
 
 
 def _post(text):
@@ -11,10 +11,11 @@ def _post(text):
 
 
 def test_compose_fits_limit_after_escaping():
-    d = Decision(1, ["RTX"], Verdict("price_drop", Price(500, "USD")), Price(450, "USD"))
-    text = compose(d, _post("<b>&" * 2000), CAPTION_LIMIT)
+    card = Card(1, "pending", "RTX", "price_drop", Price(450, "USD"), Price(500, "USD"), _post("<b>&" * 2000),
+                last_price=Price(450, "USD"))
+    text = compose(card, CAPTION_LIMIT)
     assert len(text) <= CAPTION_LIMIT
-    assert "500 USD → <b>450 USD</b>" in text
+    assert "🟢 Цена снизилась: было 500 USD, стало <b>450 USD</b>" in text
     assert "&lt;Тбилиси&gt;" in text
 
 

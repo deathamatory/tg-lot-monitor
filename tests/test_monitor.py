@@ -8,6 +8,7 @@ from telethon.tl.custom import Message
 from telethon.tl.types import Channel, ChatPhotoEmpty, PeerChannel, PeerUser, User
 
 from lotmon.app import Monitor
+from lotmon.notifier import Sent
 from lotmon.storage import Store
 
 
@@ -35,10 +36,23 @@ class FakeReader:
 
 class FakeNotifier:
     def __init__(self):
-        self.sent = []
+        self.sent, self.edited, self.alerts = [], [], []
+        self.errors = []      # что бросить при следующих отправках
 
-    async def send(self, decision, post, photos):
-        self.sent.append((decision, post))
+    async def send(self, card, photos, photos_done, **state):
+        if self.errors:
+            raise self.errors.pop(0)
+        self.sent.append((card, card.post))
+        return Sent(100 + len(self.sent), bool(photos), True)
+
+    async def edit(self, card, **state):
+        self.edited.append(card)
+        return Sent(card.message_id, card.is_caption, card.with_contact)
+
+    async def alert(self, text):
+        if self.errors:
+            raise self.errors.pop(0)
+        self.alerts.append(text)
 
 
 def make(tmp_path):
@@ -54,6 +68,8 @@ def make(tmp_path):
     mon.lock = asyncio.Lock()
     mon.stats = {"checked": 0, "matched": 0, "sent": 0}
     mon._rules, mon._rules_version = [], -1
+    mon.login_lost = asyncio.Event()
+    mon.gap_since, mon.hold_sends, mon.hold_edits, mon.fresh = None, 0.0, 0.0, {}
     return mon, vasya
 
 
@@ -169,7 +185,7 @@ def test_backfill_period_is_per_search(tmp_path):
 
     asyncio.run(mon.backfill())
     assert [post.text for _, post in mon.notifier.sent] == ["Продам RTX 3090 давно"]
-    assert mon.notifier.sent[0][0].search_names == ["RTX"]
+    assert mon.notifier.sent[0][0].search_name == "RTX"
     assert mon.store.pending_backfill() == []
 
 

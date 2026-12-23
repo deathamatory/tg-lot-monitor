@@ -15,7 +15,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from . import settings as S
 from .matcher import PatternError, parse_pattern
-from .notifier import action_rows
+from .notifier import action_rows, day, times
 from .storage import Store
 
 HELP = """<b>Как писать шаблоны</b>
@@ -46,8 +46,8 @@ def main_menu(store: Store) -> tuple[str, InlineKeyboardMarkup]:
     return text, kb(
         [("🔎 Мои поиски", "sl"), ("➕ Новый поиск", "na")],
         [("▶️ Возобновить" if paused else "⏸ Пауза", "ps"), ("🕘 История", "h:0")],
-        [("🙈 Скрытые", "hl"), ("⚙️ Настройки", "set")],
-        [("❓ Шаблоны", "help")],
+        [(f"⭐ Слежу ({len(store.follows())})", "fl"), ("🙈 Скрытые", "hl")],
+        [("⚙️ Настройки", "set"), ("❓ Шаблоны", "help")],
     )
 
 
@@ -110,6 +110,9 @@ def patterns_view(store: Store, sid: int, kind: str) -> tuple[str, InlineKeyboar
     return text, kb(*rows)
 
 
+HISTORY_MARKS = {"price_drop": "🟢 ", "price_rise": "🔴 ", "sold": "✅ "}
+
+
 def history_view(store: Store, offset: int) -> tuple[str, InlineKeyboardMarkup]:
     page = 10
     finds = store.history(limit=page + 1, offset=offset)
@@ -119,7 +122,7 @@ def history_view(store: Store, offset: int) -> tuple[str, InlineKeyboardMarkup]:
     for f in finds[:page]:
         when = time.strftime("%d.%m %H:%M", time.gmtime(f.created))
         price = f" — {escape(str(f.price))}" if f.price else ""
-        mark = "📉 " if f.kind == "price_drop" else ("🙅 " if f.status == "hidden" else "")
+        mark = "🙅 " if f.status == "hidden" else HISTORY_MARKS.get(f.kind, "")
         name = escape(f.search_name or "")
         where = escape(f.chat_title or "")
         link = f" <a href=\"{escape(f.link)}\">→</a>" if f.link else ""
@@ -130,6 +133,34 @@ def history_view(store: Store, offset: int) -> tuple[str, InlineKeyboardMarkup]:
     if len(finds) > page:
         nav.append(("Старее »", f"h:{offset + page}"))
     return "\n\n".join(lines), kb(nav, [("« Меню", "m")])
+
+
+FOLLOWS_MAX = 20
+
+
+def follows_view(store: Store) -> tuple[str, InlineKeyboardMarkup]:
+    cards = store.follows()
+    if not cards:
+        return ("Ты пока ни за чем не следишь. Нажми «⭐ Следить» под объявлением: напишу, если продавец "
+                "изменит цену или напишет, что продано."), kb([("« Меню", "m")])
+    lines, buttons = ["<b>Слежу</b>\nНажми на номер, чтобы перестать следить."], []
+    for n, c in enumerate(cards[:FOLLOWS_MAX], 1):
+        title = " ".join(c.post.text.split())
+        title = escape(title[:80] + ("…" if len(title) > 80 else ""))
+        link = c.last_link or c.post.link
+        facts = [escape(str(c.last_price))] if c.last_price else []
+        if c.posts > 1:
+            facts.append(f"выложено {times(c.posts)} с {day(c.first_seen)}")
+        if c.sold:
+            facts.append("✅ продано")
+        elif c.deleted:
+            facts.append("🗑 пост удалён")
+        lines.append(f"{n}. " + (f"<a href=\"{escape(link)}\">{title}</a>" if link else title)
+                     + ("\n" + " · ".join(facts) if facts else ""))
+        buttons.append((f"❌ {n}", f"fu:{c.find_id}"))
+    if len(cards) > FOLLOWS_MAX:
+        lines.append(f"Показаны последние {FOLLOWS_MAX} из {len(cards)}.")
+    return "\n\n".join(lines), kb(*[buttons[i:i + 5] for i in range(0, len(buttons), 5)], [("« Меню", "m")])
 
 
 HIDDEN_LIST_MAX = 40
@@ -309,6 +340,15 @@ def build_router(store: Store, owner_id: int) -> Router:
     async def cb_history(c: CallbackQuery):
         await show(c, *history_view(store, int(c.data[2:])))
 
+    @r.callback_query(F.data == "fl")
+    async def cb_follows(c: CallbackQuery):
+        await show(c, *follows_view(store))
+
+    @r.callback_query(F.data.startswith("fu:"))
+    async def cb_unfollow_from_list(c: CallbackQuery):
+        store.unfollow(int(c.data[3:]))
+        await show(c, *follows_view(store))
+
     @r.callback_query(F.data == "hl")
     async def cb_hidden(c: CallbackQuery):
         await show(c, *hidden_view(store))
@@ -361,13 +401,18 @@ def build_router(store: Store, owner_id: int) -> Router:
                        show_alert=True)
 
     # --- кнопки под уведомлением -----------------------------------------
+    def followed(find_id: int) -> bool | None:
+        """Следим ли за лотом. None — карточки нет (прислано старой версией), кнопку не показываем."""
+        card = store.card(store.current_find(find_id))
+        return card.followed if card else None
+
     def notif_kb(c: CallbackQuery, f) -> InlineKeyboardMarkup:
         """Ссылки оставляем как были, кнопки действий строим по текущему состоянию."""
         old = c.message.reply_markup.inline_keyboard if c.message.reply_markup else []
         links = [row for row in old if all(b.url for b in row)]
         rows = action_rows(f.id, has_seller=bool(f.seller_key),
                            seller_hidden=store.is_hidden(f.seller_key),
-                           chat_hidden=store.is_chat_hidden(f.chat_id))
+                           chat_hidden=store.is_chat_hidden(f.chat_id), followed=followed(f.id))
         return InlineKeyboardMarkup(inline_keyboard=[*rows, *links])
 
     async def refresh(c: CallbackQuery, f, toast: str, alert: bool = True) -> None:
@@ -379,12 +424,35 @@ def build_router(store: Store, owner_id: int) -> Router:
 
     @r.callback_query(F.data.startswith("ni:"))
     async def cb_not_interesting(c: CallbackQuery):
-        store.set_find_status(int(c.data[3:]), "hidden")
+        find_id = int(c.data[3:])
+        card = store.card(find_id)
+        # под старым сообщением той же находки (цену с тех пор снизили правкой) убираем только его
+        if not card or card.message_id == c.message.message_id:
+            store.set_find_status(find_id, "hidden")
+            store.unfollow(find_id)
         try:
             await c.message.delete()
             await c.answer("Убрал это объявление. Остальное от продавца и из канала будет приходить.")
         except TelegramBadRequest:
             await c.answer("Отметил как неинтересное")
+
+    @r.callback_query(F.data.startswith("fo:"))
+    async def cb_follow(c: CallbackQuery):
+        f = store.find(int(c.data[3:]))
+        if not f or not store.follow(store.current_find(f.id)):
+            await c.answer("Это объявление прислано до обновления, за ним следить не получится", show_alert=True)
+            return
+        await refresh(c, f, "Слежу. Напишу, если продавец изменит цену или напишет, что продано. "
+                            "Список: Меню → Слежу.")
+
+    @r.callback_query(F.data.startswith("fx:"))
+    async def cb_unfollow(c: CallbackQuery):
+        f = store.find(int(c.data[3:]))
+        if f:
+            store.unfollow(store.current_find(f.id))
+            await refresh(c, f, "Больше не слежу", alert=False)
+        else:
+            await c.answer("Больше не слежу")
 
     @r.callback_query(F.data.startswith("hs:"))
     async def cb_hide_seller(c: CallbackQuery):

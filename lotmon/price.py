@@ -1,4 +1,4 @@
-"""Достаём цену из текста объявления. Нужна только для правила «повтор, но цена снизилась»."""
+"""Достаём цену из текста объявления: для правила «повтор, но цена снизилась» и пометок в карточке."""
 
 from __future__ import annotations
 
@@ -18,7 +18,8 @@ _CURRENCIES = [
     ("UAH", r"₴|грн|uah"),
 ]
 _CUR_RE = "|".join(f"(?P<{code}>{rx})" for code, rx in _CURRENCIES)
-_NUM = r"(?P<num>\d{1,3}(?:[  .,]\d{3})+|\d+(?:[.,]\d+)?)\s*(?P<mult>к|k|тыс\.?|т\.р\.?|тр\b|млн)?"
+# (?<!\d): в «RTX 3060 700 лари» число не может начаться с середины «3060» и стать «060 700»
+_NUM = r"(?P<num>(?<!\d)\d{1,3}(?:[  .,]\d{3})+|(?<!\d)\d+(?:[.,]\d+)?)\s*(?P<mult>к|k|тыс\.?|т\.р\.?|тр\b|млн)?"
 
 _AFTER = re.compile(_NUM + r"\s*(?:" + _CUR_RE + r")", re.IGNORECASE)
 _BEFORE = re.compile(r"(?:" + _CUR_RE + r")\s*" + _NUM, re.IGNORECASE)
@@ -80,6 +81,19 @@ def parse_price(text: str) -> Price | None:
         if value and value > 0:
             return Price(value, None)
     return None
+
+
+def without_prices(text: str) -> str:
+    """Текст без цен: остаются номера моделей, объём памяти и прочие числа самого товара."""
+    t = (text or "").replace("ё", "е")
+    for rx in (_AFTER, _BEFORE, _LABEL):
+        t = rx.sub(" ", t)
+    return t
+
+
+def changed(new: Price | None, old: Price | None) -> bool:
+    """Цена стала другой: обе известны и в одной валюте."""
+    return bool(new and old and new.currency == old.currency and new.amount != old.amount)
 
 
 def is_lower(new: Price | None, old: Price | None) -> bool:
